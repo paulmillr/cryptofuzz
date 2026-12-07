@@ -78,6 +78,7 @@ function engineOptions(args, engineChild = false) {
   const baseSeed = seedValue(args.seed, '--seed');
   const coverageEvery = integerArgument(args, 'coverage-every', { optional: true });
   const coverageSeconds = integerArgument(args, 'coverage-seconds', { optional: true });
+  const idleSeconds = integerArgument(args, 'idle-seconds', { optional: true });
   if (coverageEvery !== undefined && coverageSeconds !== undefined) {
     throw new Error('use only one of --coverage-every or --coverage-seconds');
   }
@@ -97,6 +98,7 @@ function engineOptions(args, engineChild = false) {
     bootstrap: engineChild ? environmentFlag('NOBLEFUZZ_ENGINE_BOOTSTRAP', true) : true,
     coverageEvery,
     coverageSeconds,
+    idleSeconds,
     guidance: engineChild ? environmentFlag('NOBLEFUZZ_ENGINE_GUIDANCE', false) : false,
   };
 }
@@ -107,7 +109,12 @@ async function supervise(args) {
   const workerSpec = args.workers ?? process.env.NOBLEFUZZ_WORKERS ?? 1;
   let workerCount = resolveWorkerCount(workerSpec);
   if (options.runs !== undefined) workerCount = Math.min(workerCount, options.runs);
-  const guidanceWorkers = integerArgument(args, 'guidance-workers', { minimum: 0, optional: true }) ?? 0;
+  let guidanceWorkers;
+  if (args['guidance-workers'] === 'auto') {
+    guidanceWorkers = Math.max(1, Math.floor(workerCount / 2));
+  } else {
+    guidanceWorkers = integerArgument(args, 'guidance-workers', { minimum: 0, optional: true }) ?? 0;
+  }
   if (guidanceWorkers > workerCount) throw new Error('--guidance-workers cannot exceed the resolved worker count');
   await mkdir(options.artifactDirectory, { recursive: true });
   const childArguments = process.argv.slice(2).filter((argument) => argument !== '--engine-child');
@@ -360,7 +367,7 @@ async function minimize(args) {
   if (output === input) throw new Error('minimized output must differ from its input');
   const testcase = decodeCase(await readFile(input, 'utf8'));
   const target = await options.project.createTarget(options.sourceDirectory);
-  const result = minimizeFailure(options.project, target, testcase, options.maxLength, options.phase);
+  const result = await minimizeFailure(options.project, target, testcase, options.maxLength, options.phase);
   await mkdir(path.dirname(output), { recursive: true });
   await writeFile(output, encodeCase(result.testcase), { flag: 'wx' });
   console.log(JSON.stringify({ ...result, testcase: undefined, input, output }));
@@ -375,7 +382,7 @@ async function reduceCorpusCommand(args) {
   const cases = [];
   for (const filename of filenames) cases.push(decodeCase(await readFile(filename, 'utf8')));
   const target = await options.project.createTarget(options.sourceDirectory);
-  const result = reduceCorpus(options.project, target, cases, options.maxLength, options.phase);
+  const result = await reduceCorpus(options.project, target, cases, options.maxLength, options.phase);
   const corpus = new Corpus(output, options.phase, options.maxLength, options.project.validateCase);
   if ((await corpus.load()).length !== 0) throw new Error(`output corpus is not empty: ${output}`);
   for (const testcase of result.cases) await corpus.add(testcase);

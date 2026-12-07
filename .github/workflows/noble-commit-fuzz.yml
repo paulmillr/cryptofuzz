@@ -8,6 +8,11 @@ on:
         required: false
         type: string
         default: ''
+      total_time:
+        description: Total fuzzing budget in seconds (defaults to per-project budget)
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -88,10 +93,29 @@ jobs:
           echo "value=$seed" >> "$GITHUB_OUTPUT"
           echo "Using fuzzing seed $seed"
 
-      - name: Fuzz with noblefuzz for two hours
+      - name: Restore persistent fuzz corpus cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            fuzzer/fuzz-corpus
+            fuzzer/fuzz-corpus-digest
+            fuzzer/fuzz-corpus-addons
+            fuzzer/fuzz-corpus-kdfs
+            fuzzer/fuzz-corpus-argon2
+            fuzzer/fuzz-corpus-stateful
+            fuzzer/fuzz-corpus-protocols
+            fuzzer/fuzz-corpus-pairing
+            fuzzer/fuzz-corpus-slh-dsa
+          key: noblefuzz-corpus-${{ steps.project.outputs.module }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            noblefuzz-corpus-${{ steps.project.outputs.module }}-${{ github.ref_name }}-
+            noblefuzz-corpus-${{ steps.project.outputs.module }}-
+
+      - name: Fuzz with noblefuzz
         working-directory: fuzzer
         env:
           FUZZ_MAX_LEN: ${{ steps.project.outputs.max_len }}
+          FUZZ_TOTAL_TIME: ${{ inputs.total_time || steps.project.outputs.default_total_time }}
           FUZZ_SEED: ${{ steps.seed.outputs.value }}
           NOBLEFUZZ_WORKERS: auto
           NOBLE_MODULE: ${{ steps.project.outputs.module }}
@@ -110,8 +134,11 @@ jobs:
             fuzzer/fuzz-artifacts/
             fuzzer/fuzz-corpus/
             fuzzer/fuzz-corpus-digest/
+            fuzzer/fuzz-corpus-addons/
             fuzzer/fuzz-corpus-kdfs/
             fuzzer/fuzz-corpus-argon2/
+            fuzzer/fuzz-corpus-stateful/
+            fuzzer/fuzz-corpus-protocols/
             fuzzer/fuzz-corpus-pairing/
             fuzzer/fuzz-corpus-slh-dsa/
           if-no-files-found: ignore

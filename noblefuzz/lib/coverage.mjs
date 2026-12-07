@@ -29,6 +29,9 @@ export class CoverageSampler {
     let failure;
     try {
       value = call();
+      if (value !== null && (typeof value === 'object' || typeof value === 'function') && typeof value.then === 'function') {
+        value = await value;
+      }
     } catch (error) {
       failure = error;
     }

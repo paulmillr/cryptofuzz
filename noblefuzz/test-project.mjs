@@ -10,7 +10,11 @@ const projectName = process.argv[2] ?? process.env.NOBLE_PROJECT;
 if (!projectName) throw new Error('usage: node test-project.mjs <noble-project>');
 const project = getProject(projectName);
 const sourceDirectory = process.env.NOBLE_SOURCE_DIR;
-const maxLength = projectName === 'noble-post-quantum' ? 65536 : 4096;
+const maxLength = projectName === 'noble-post-quantum'
+  ? 65536
+  : projectName === 'noble-hashes' || projectName === 'noble-ciphers'
+    ? 16384
+    : 4096;
 const target = await project.createTarget(sourceDirectory);
 const temporary = await mkdtemp(path.join(os.tmpdir(), `noblefuzz-${projectName}-`));
 try {

@@ -9,12 +9,12 @@ async function manifest(directory) {
 
 const projectName = process.env.PROJECT_NAME;
 const projects = new Map([
-  ['noble-hashes', { packageName: '@noble/hashes', maxLength: 4096 }],
-  ['noble-ciphers', { packageName: '@noble/ciphers', maxLength: 4096 }],
-  ['noble-curves', { packageName: '@noble/curves', maxLength: 4096 }],
-  ['noble-post-quantum', { packageName: '@noble/post-quantum', maxLength: 65536 }],
-  ['noble-secp256k1', { packageName: '@noble/secp256k1', maxLength: 4096 }],
-  ['noble-ed25519', { packageName: '@noble/ed25519', maxLength: 4096 }],
+  ['noble-hashes', { packageName: '@noble/hashes', maxLength: 16384, defaultTotalTime: 1800 }],
+  ['noble-ciphers', { packageName: '@noble/ciphers', maxLength: 16384, defaultTotalTime: 1800 }],
+  ['noble-curves', { packageName: '@noble/curves', maxLength: 4096, defaultTotalTime: 3600 }],
+  ['noble-post-quantum', { packageName: '@noble/post-quantum', maxLength: 65536, defaultTotalTime: 3600 }],
+  ['noble-secp256k1', { packageName: '@noble/secp256k1', maxLength: 4096, defaultTotalTime: 1800 }],
+  ['noble-ed25519', { packageName: '@noble/ed25519', maxLength: 4096, defaultTotalTime: 1800 }],
 ]);
 const selected = projects.get(projectName);
 if (selected === undefined) throw new Error(`noblefuzz does not support ${JSON.stringify(projectName)}`);
@@ -32,5 +32,5 @@ if (engine.name !== 'noblefuzz' || engine.dependencies?.[selected.packageName] =
 }
 
 await appendFile(process.env.GITHUB_OUTPUT,
-  `module=${projectName}\nsource_package=${selected.packageName}\nmax_len=${selected.maxLength}\n`);
+  `module=${projectName}\nsource_package=${selected.packageName}\nmax_len=${selected.maxLength}\ndefault_total_time=${selected.defaultTotalTime}\n`);
 console.log(`Selected noblefuzz for ${selected.packageName}`);

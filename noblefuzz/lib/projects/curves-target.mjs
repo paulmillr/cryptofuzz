@@ -11,6 +11,11 @@ import {
 import mcl from 'mcl-wasm';
 import * as tinySecp from 'tiny-secp256k1';
 import { buildBn128 } from 'ffjavascript';
+import {
+  assertOwnedOutput,
+  assertUnmodified,
+  wrapBytes,
+} from '../layout.mjs';
 import { packageImporter } from '../package-importer.mjs';
 
 const NODE_CURVES = new Set(getCurves());
@@ -62,6 +67,27 @@ function b64(bytes) {
   return Buffer.from(bytes).toString('base64url');
 }
 
+function deterministicRng(seedA, seedB, label = '') {
+  let counter = 0;
+  return (length) => {
+    const out = new Uint8Array(length);
+    let pos = 0;
+    while (pos < length) {
+      const h = createHash('sha256')
+        .update(label)
+        .update(seedA)
+        .update(seedB)
+        .update(Uint8Array.of(counter & 0xff, (counter >>> 8) & 0xff, (counter >>> 16) & 0xff, (counter >>> 24) & 0xff))
+        .digest();
+      counter++;
+      const take = Math.min(h.length, length - pos);
+      out.set(h.subarray(0, take), pos);
+      pos += take;
+    }
+    return out;
+  };
+}
+
 function normalizedScalar(curve, bytes) {
   const order = curve.Point.Fn.ORDER;
   return bytesToNumber(bytes) % (order - 1n) + 1n;
@@ -101,9 +127,33 @@ function nodeKeyPair(info, secret, publicKey) {
   return { privateKey, publicKey: createPublicKey(privateKey) };
 }
 
+function nodePublicKeyFromBytes(info, publicKey) {
+  if (info.jwkCurve === undefined) return undefined;
+  let jwk;
+  if (info.kind === 'weierstrass') {
+    const affine = info.curve.Point.fromBytes(publicKey).toAffine();
+    const length = info.curve.Point.Fp.BYTES;
+    jwk = {
+      kty: 'EC',
+      crv: info.jwkCurve,
+      x: b64(numberToBytes(affine.x, length)),
+      y: b64(numberToBytes(affine.y, length)),
+    };
+  } else {
+    jwk = { kty: 'OKP', crv: info.jwkCurve, x: b64(publicKey) };
+  }
+  return createPublicKey({ key: jwk, format: 'jwk' });
+}
+
 function mclPoint(kind, point) {
   const result = new mcl[kind]();
   result.deserialize(point.toBytes(true));
+  return result;
+}
+
+function mclDeserializeBytes(kind, bytes) {
+  const result = new mcl[kind]();
+  result.deserialize(bytes);
   return result;
 }
 
@@ -148,9 +198,6 @@ function mclGroupOracle(testcase, result, P, P2, Q, Q2, a, b) {
       oracle = mcl.add(mcl.mul(mP, mclScalar(b)), mcl.mul(mP2, mclScalar(a)));
       break;
     default:
-      // Hash/map/sign outputs use different API-level DST conventions in mcl,
-      // but successful deserialization still independently validates subgroup
-      // membership and standardized point encoding.
       if (resultBytes !== undefined) oracle = mclPoint(kind, result);
   }
   if (oracle === undefined) return;
@@ -274,33 +321,53 @@ function pointOperation(info, testcase) {
     result = P.double();
     assert(result.equals(P.add(P)), 'point doubling identity', testcase);
   }
-  // The group identity is a valid result of subtraction (and occasionally
-  // addition), but SEC1 does not encode it and assertValidity intentionally
-  // rejects it. Check codecs only for encodable non-identity points.
   if (result.is0()) return Uint8Array.of(0);
   result.assertValidity();
-  assert(curve.Point.fromBytes(result.toBytes(true)).equals(result), 'point codec round-trip', testcase);
+  const compressed = result.toBytes(true);
+  assert(curve.Point.fromBytes(compressed).equals(result), 'point compressed codec round-trip', testcase);
+  if (info.kind === 'weierstrass') {
+    const uncompressed = result.toBytes(false);
+    assert(curve.Point.fromBytes(uncompressed).equals(result), 'point uncompressed codec round-trip', testcase);
+  }
   if (info.name === 'secp256k1') {
     const oracle = testcase.operation === 'ECC_Point_Mul'
       ? tinySecp.pointMultiply(P.toBytes(true), normalizedSecret(info, testcase.secretB), true)
       : undefined;
-    if (oracle !== undefined) equalBytes(result.toBytes(true), oracle, 'tiny-secp256k1 WASM point oracle', testcase);
+    if (oracle !== undefined) equalBytes(compressed, oracle, 'tiny-secp256k1 WASM point oracle', testcase);
   }
-  return result.toBytes(true);
+  return compressed;
+}
+
+function damagedMessage(message) {
+  if (message.length === 0) return Uint8Array.of(1);
+  const copy = Uint8Array.from(message);
+  copy[0] ^= 1;
+  return copy;
 }
 
 function eccOperation(info, testcase) {
   const curve = info.curve;
-  const secretA = normalizedSecret(info, testcase.secretA);
-  const secretB = normalizedSecret(info, testcase.secretB);
-  const publicA = curve.getPublicKey(secretA);
-  const publicB = curve.getPublicKey(secretB);
+  const offset = testcase.offset ?? 0;
+  const asBuffer = testcase.asBuffer === true;
+  const secretARaw = normalizedSecret(info, testcase.secretA);
+  const secretBRaw = normalizedSecret(info, testcase.secretB);
+  const secretAW = wrapBytes(secretARaw, offset, asBuffer);
+  const secretBW = wrapBytes(secretBRaw, (offset + 1) & 3, asBuffer);
+  const msgW = wrapBytes(testcase.message, (offset + 2) & 3, asBuffer);
+
+  const publicA = curve.getPublicKey(secretAW.view);
+  const publicB = curve.getPublicKey(secretBW.view);
+  assertUnmodified(secretAW, `${info.name} getPublicKey secretA`);
+  assertUnmodified(secretBW, `${info.name} getPublicKey secretB`);
+  assertOwnedOutput(publicA, [secretAW.view], `${info.name} getPublicKey`);
 
   if (testcase.operation === 'ECC_PrivateToPublic') {
     if (info.kind === 'weierstrass') {
       curve.Point.fromBytes(publicA).assertValidity();
-      const node = nodePublicAndSecret(info, secretA, publicA);
-      if (info.name === 'secp256k1') equalBytes(publicA, tinySecp.pointFromScalar(secretA, true), 'tiny-secp256k1 WASM public key oracle', testcase);
+      const uncompressed = curve.getPublicKey(secretAW.view, false);
+      assert(curve.Point.fromBytes(uncompressed).equals(curve.Point.fromBytes(publicA)), 'uncompressed pubkey parity', testcase);
+      const node = nodePublicAndSecret(info, secretARaw, publicA);
+      if (info.name === 'secp256k1') equalBytes(publicA, tinySecp.pointFromScalar(secretARaw, true), 'tiny-secp256k1 WASM public key oracle', testcase);
       return node?.getPublicKey(undefined, 'compressed') ?? publicA;
     }
     if (typeof curve.utils?.isValidPublicKey === 'function') {
@@ -311,20 +378,28 @@ function eccOperation(info, testcase) {
     return publicA;
   }
   if (testcase.operation === 'ECC_ValidatePubkey') {
-    assert(curve.utils.isValidPublicKey(publicA), 'valid public key accepted', testcase);
-    if (info.kind === 'weierstrass') curve.Point.fromBytes(publicA).assertValidity();
+    const pubW = wrapBytes(publicA, offset, asBuffer);
+    assert(curve.utils.isValidPublicKey(pubW.view), 'valid public key accepted', testcase);
+    assertUnmodified(pubW, `${info.name} isValidPublicKey`);
+    if (info.kind === 'weierstrass') curve.Point.fromBytes(pubW.view).assertValidity();
     return publicA;
   }
   if (testcase.operation === 'ECDH_Derive') {
-    const sharedA = curve.getSharedSecret(secretA, publicB);
-    const sharedB = curve.getSharedSecret(secretB, publicA);
+    const pubAW = wrapBytes(publicA, offset, asBuffer);
+    const pubBW = wrapBytes(publicB, (offset + 2) & 3, asBuffer);
+    const sharedA = curve.getSharedSecret(secretAW.view, pubBW.view);
+    const sharedB = curve.getSharedSecret(secretBW.view, pubAW.view);
+    assertUnmodified(secretAW, `${info.name} ECDH secretA`);
+    assertUnmodified(secretBW, `${info.name} ECDH secretB`);
+    assertUnmodified(pubAW, `${info.name} ECDH pubA`);
+    assertUnmodified(pubBW, `${info.name} ECDH pubB`);
     equalBytes(sharedA, sharedB, 'ECDH symmetry', testcase);
     if (info.kind === 'weierstrass') {
-      const node = nodePublicAndSecret(info, secretA, publicA);
+      const node = nodePublicAndSecret(info, secretARaw, publicA);
       if (node !== undefined) equalBytes(sharedA.subarray(1), node.computeSecret(publicB), 'Node/OpenSSL ECDH oracle', testcase);
     } else if (info.kind === 'montgomery' && info.jwkCurve !== undefined) {
-      const a = nodeKeyPair(info, secretA, publicA);
-      const b = nodeKeyPair(info, secretB, publicB);
+      const a = nodeKeyPair(info, secretARaw, publicA);
+      const b = nodeKeyPair(info, secretBRaw, publicB);
       equalBytes(sharedA, diffieHellman({ privateKey: a.privateKey, publicKey: b.publicKey }),
         'Node native Montgomery ECDH oracle', testcase);
     }
@@ -333,12 +408,18 @@ function eccOperation(info, testcase) {
   if (testcase.operation.startsWith('ECC_Point_')) return pointOperation(info, testcase);
 
   const options = info.kind === 'weierstrass' ? { prehash: true, format: 'compact' } : undefined;
-  const signature = curve.sign(testcase.message, secretA, options);
-  assert(curve.verify(signature, testcase.message, publicA, options), 'signature verification', testcase);
-  const damaged = Uint8Array.from(testcase.message);
-  if (damaged.length === 0) damaged.push?.(1);
-  else damaged[0] ^= 1;
-  if (damaged.length > 0) assert(!curve.verify(signature, damaged, publicA, options), 'modified-message signature rejection', testcase);
+  const signature = curve.sign(msgW.view, secretAW.view, options);
+  assertUnmodified(msgW, `${info.name} sign message`);
+  assertUnmodified(secretAW, `${info.name} sign secret`);
+  assertOwnedOutput(signature, [msgW.view, secretAW.view], `${info.name} sign`);
+  const sigW = wrapBytes(signature, offset, asBuffer);
+  const pubW = wrapBytes(publicA, (offset + 1) & 3, asBuffer);
+  assert(curve.verify(sigW.view, msgW.view, pubW.view, options), 'signature verification', testcase);
+  assertUnmodified(sigW, `${info.name} verify sig`);
+  assertUnmodified(pubW, `${info.name} verify pub`);
+
+  const damaged = damagedMessage(testcase.message);
+  assert(!curve.verify(signature, damaged, publicA, options), 'modified-message signature rejection', testcase);
   const damagedSignature = Uint8Array.from(signature);
   damagedSignature[bytesIndex(testcase.secretB, damagedSignature.length)] ^= 1;
   let acceptedDamagedSignature = false;
@@ -352,9 +433,9 @@ function eccOperation(info, testcase) {
   if (info.name === 'secp256k1') {
     const digest = createHash('sha256').update(testcase.message).digest();
     assert(tinySecp.verify(digest, publicA, signature), 'tiny-secp256k1 WASM signature oracle', testcase);
-    equalBytes(signature, tinySecp.sign(digest, secretA), 'tiny-secp256k1 WASM deterministic signature oracle', testcase);
+    equalBytes(signature, tinySecp.sign(digest, secretARaw), 'tiny-secp256k1 WASM deterministic signature oracle', testcase);
   }
-  const nativeKeys = nodeKeyPair(info, secretA, publicA);
+  const nativeKeys = nodeKeyPair(info, secretARaw, publicA);
   if (nativeKeys !== undefined) {
     const algorithm = info.kind === 'weierstrass' ? info.nodeHash : null;
     const key = info.kind === 'weierstrass'
@@ -370,7 +451,7 @@ function eccOperation(info, testcase) {
       'Node native signature generation oracle', testcase);
   }
   if (testcase.operation === 'ECDSA_Recover' && info.kind === 'weierstrass') {
-    const recoveredSignature = curve.sign(testcase.message, secretA, { prehash: true, format: 'recovered' });
+    const recoveredSignature = curve.sign(testcase.message, secretARaw, { prehash: true, format: 'recovered' });
     const recovered = curve.recoverPublicKey(recoveredSignature, testcase.message, { prehash: true });
     equalBytes(recovered, publicA, 'ECDSA recovery', testcase);
   }
@@ -379,13 +460,22 @@ function eccOperation(info, testcase) {
 
 function schnorrOperation(curves, testcase) {
   const info = curves.get('secp256k1');
+  const offset = testcase.offset ?? 0;
+  const asBuffer = testcase.asBuffer === true;
   const secret = normalizedSecret(info, testcase.secretA);
-  const publicKey = info.schnorr.getPublicKey(secret);
-  const aux = new Uint8Array(32);
-  const signature = info.schnorr.sign(testcase.message, secret, aux);
-  assert(info.schnorr.verify(signature, testcase.message, publicKey), 'Schnorr verification', testcase);
+  const secretW = wrapBytes(secret, offset, asBuffer);
+  const msgW = wrapBytes(testcase.message, (offset + 1) & 3, asBuffer);
+  const auxW = wrapBytes(testcase.secretB.subarray(0, 32), (offset + 2) & 3, asBuffer);
+  const publicKey = info.schnorr.getPublicKey(secretW.view);
+  const signature = info.schnorr.sign(msgW.view, secretW.view, auxW.view);
+  assertUnmodified(secretW, 'Schnorr sign secret');
+  assertUnmodified(msgW, 'Schnorr sign msg');
+  assertUnmodified(auxW, 'Schnorr sign aux');
+  assertOwnedOutput(signature, [msgW.view, secretW.view, auxW.view], 'Schnorr sign');
+  assert(info.schnorr.verify(signature, msgW.view, publicKey), 'Schnorr verification', testcase);
   assert(tinySecp.verifySchnorr(testcase.message, publicKey, signature), 'tiny-secp256k1 WASM Schnorr oracle', testcase);
-  equalBytes(signature, tinySecp.signSchnorr(testcase.message, secret, aux), 'tiny-secp256k1 WASM deterministic Schnorr oracle', testcase);
+  equalBytes(signature, tinySecp.signSchnorr(testcase.message, secret, testcase.secretB.subarray(0, 32)),
+    'tiny-secp256k1 WASM deterministic Schnorr oracle', testcase);
   const damaged = Uint8Array.from(signature);
   damaged[bytesIndex(testcase.secretB, damaged.length)] ^= 1;
   assert(!info.schnorr.verify(damaged, testcase.message, publicKey), 'modified Schnorr signature rejection', testcase);
@@ -401,7 +491,7 @@ function materializeRawCurve(curves, testcase) {
   if (['ECC_PrivateToPublic', 'ECDSA_Sign', 'Schnorr_Sign'].includes(testcase.operation)) {
     raw.privateKey = Uint8Array.from(secretA);
   }
-  if (testcase.operation === 'Schnorr_Sign') raw.aux = new Uint8Array(32);
+  if (testcase.operation === 'Schnorr_Sign') raw.aux = Uint8Array.from(testcase.secretB.subarray(0, 32));
   if (testcase.operation === 'ECC_ValidatePubkey') raw.publicKey = Uint8Array.from(curve.getPublicKey(secretA));
   if (testcase.operation === 'ECDH_Derive') {
     raw.secretKey = Uint8Array.from(secretA);
@@ -411,6 +501,10 @@ function materializeRawCurve(curves, testcase) {
     const options = info.kind === 'weierstrass' ? { prehash: true, format: 'compact' } : undefined;
     raw.publicKey = Uint8Array.from(curve.getPublicKey(secretA));
     raw.signature = Uint8Array.from(curve.sign(testcase.message, secretA, options));
+  }
+  if (testcase.operation === 'ECDSA_DER') {
+    raw.publicKey = Uint8Array.from(curve.getPublicKey(secretA, testcase.uncompressed !== true));
+    raw.signature = Uint8Array.from(curve.sign(testcase.message, secretA, { prehash: true, format: 'der' }));
   }
   if (testcase.operation === 'ECDSA_Recover') {
     raw.signature = Uint8Array.from(curve.sign(testcase.message, secretA, { prehash: true, format: 'recovered' }));
@@ -422,7 +516,7 @@ function materializeRawCurve(curves, testcase) {
   if (testcase.operation.startsWith('ECC_Point_')) {
     const a = normalizedScalar(curve, testcase.secretA);
     const b = normalizedScalar(curve, testcase.secretB);
-    raw.pointA = Uint8Array.from(curve.Point.BASE.multiply(a).toBytes(true));
+    raw.pointA = Uint8Array.from(curve.Point.BASE.multiply(a).toBytes(testcase.uncompressed !== true));
     if (['ECC_Point_Add', 'ECC_Point_Sub', 'ECC_Point_Cmp'].includes(testcase.operation)) {
       raw.pointB = Uint8Array.from(curve.Point.BASE.multiply(b).toBytes(true));
     }
@@ -436,26 +530,79 @@ function executeRawCurve(curves, testcase) {
   const curve = info.curve;
   if (testcase.operation === 'ECC_PrivateToPublic') {
     const publicKey = attempt(() => curve.getPublicKey(testcase.privateKey));
-    if (!publicKey.accepted) return rawOutcome(false);
+    if (!publicKey.accepted) {
+      if (info.name === 'secp256k1' && testcase.privateKey.length === 32) {
+        const oracle = attempt(() => tinySecp.pointFromScalar(testcase.privateKey, true));
+        assert(!oracle.accepted || oracle.value === null, 'raw tiny-secp256k1 rejected-scalar agreement', testcase);
+      }
+      return rawOutcome(false);
+    }
     assert(publicKey.value instanceof Uint8Array, 'raw public-key output shape', testcase);
     if (info.kind === 'weierstrass' || info.kind === 'edwards') curve.Point.fromBytes(publicKey.value).assertValidity();
+    if (info.name === 'secp256k1') {
+      equalBytes(publicKey.value, tinySecp.pointFromScalar(testcase.privateKey, true), 'raw tiny-secp256k1 pubkey oracle', testcase);
+    } else if (info.kind === 'weierstrass' && info.nodeName && NODE_CURVES.has(info.nodeName)) {
+      nodePublicAndSecret(info, testcase.privateKey, publicKey.value);
+    }
     return rawOutcome(true, publicKey.value);
   }
   if (testcase.operation === 'ECC_ValidatePubkey') {
     const checked = attempt(() => curve.utils.isValidPublicKey(testcase.publicKey));
-    if (!checked.accepted || checked.value !== true) return rawOutcome(false);
-    if (info.kind === 'weierstrass' || info.kind === 'edwards') {
-      // ed25519 defaults isValidPublicKey to ZIP-215 laxity; decode with the same rules,
-      // otherwise non-canonical y (>= p) validates but strict RFC 8032 fromBytes throws.
-      const parsed = info.kind === 'edwards'
-        ? curve.Point.fromBytes(testcase.publicKey, true)
-        : curve.Point.fromBytes(testcase.publicKey);
+    const nobleValid = checked.accepted && checked.value === true;
+    if (info.name === 'secp256k1') {
+      const tinyValid = attempt(() => tinySecp.isPoint(testcase.publicKey));
+      if (tinyValid.accepted) {
+        assert(tinyValid.value === nobleValid, 'raw tiny-secp256k1 pubkey validation oracle', testcase);
+      }
+    } else if (info.kind === 'weierstrass' && info.nodeName && NODE_CURVES.has(info.nodeName)) {
+      const ecdh = createECDH(info.nodeName);
+      ecdh.generateKeys();
+      const nodeValid = attempt(() => ecdh.computeSecret(testcase.publicKey)).accepted;
+      if (testcase.publicKey.length === curve.lengths.publicKey || testcase.publicKey.length === curve.lengths.publicKeyUncompressed) {
+        assert(nodeValid === nobleValid, 'raw Node/OpenSSL pubkey validation oracle', testcase);
+      }
+    }
+    if (!nobleValid) return rawOutcome(false);
+    if (info.kind === 'weierstrass') {
+      const parsed = curve.Point.fromBytes(testcase.publicKey);
+      assert(!parsed.is0(), 'Weierstrass valid public key must not be infinity', testcase);
       parsed.assertValidity();
+    } else if (info.kind === 'edwards') {
+      const parsed = curve.Point.fromBytes(testcase.publicKey, true);
+      if (!parsed.is0()) parsed.assertValidity();
     }
     return rawOutcome(true, testcase.publicKey);
   }
   if (testcase.operation === 'ECDH_Derive') {
     const shared = attempt(() => curve.getSharedSecret(testcase.secretKey, testcase.publicKey));
+    if (info.kind === 'weierstrass' && info.nodeName && NODE_CURVES.has(info.nodeName) &&
+        testcase.secretKey.length === curve.lengths.secretKey &&
+        (testcase.publicKey.length === curve.lengths.publicKey || testcase.publicKey.length === curve.lengths.publicKeyUncompressed)) {
+      const oracle = attempt(() => {
+        const ecdh = createECDH(info.nodeName);
+        ecdh.setPrivateKey(testcase.secretKey);
+        return ecdh.computeSecret(testcase.publicKey);
+      });
+      if (shared.accepted && oracle.accepted) {
+        equalBytes(shared.value.subarray(1), oracle.value, 'raw Node/OpenSSL ECDH oracle', testcase);
+      } else if (shared.accepted !== oracle.accepted) {
+        // Node's ECDH accepts scalar >= order via reduction on some curves, while Noble rejects;
+        // Noble must never accept what OpenSSL rejects.
+        assert(!shared.accepted, 'raw Node/OpenSSL ECDH acceptance mismatch', testcase);
+      }
+    } else if (info.kind === 'montgomery' && info.jwkCurve !== undefined &&
+        testcase.secretKey.length === curve.lengths.secretKey &&
+        testcase.publicKey.length === curve.lengths.publicKey) {
+      const oracle = attempt(() => {
+        const pubA = curve.getPublicKey(testcase.secretKey);
+        const priv = createPrivateKey({ key: { kty: 'OKP', crv: info.jwkCurve, x: b64(pubA), d: b64(testcase.secretKey) }, format: 'jwk' });
+        const pub = createPublicKey({ key: { kty: 'OKP', crv: info.jwkCurve, x: b64(testcase.publicKey) }, format: 'jwk' });
+        return diffieHellman({ privateKey: priv, publicKey: pub });
+      });
+      if (shared.accepted && oracle.accepted) {
+        equalBytes(shared.value, oracle.value, 'raw Node Montgomery ECDH oracle', testcase);
+      }
+    }
     if (!shared.accepted) return rawOutcome(false);
     assert(shared.value instanceof Uint8Array, 'raw ECDH output shape', testcase);
     equalBytes(curve.getSharedSecret(testcase.secretKey, testcase.publicKey), shared.value,
@@ -495,6 +642,42 @@ function executeRawCurve(curves, testcase) {
   if (testcase.operation === 'ECDSA_Verify') {
     const options = info.kind === 'weierstrass' ? { prehash: true, format: 'compact' } : undefined;
     const verified = attempt(() => curve.verify(testcase.signature, testcase.message, testcase.publicKey, options));
+    const nobleOk = verified.accepted && verified.value === true;
+    if (info.name === 'secp256k1' && testcase.signature.length === 64 &&
+        (testcase.publicKey.length === 33 || testcase.publicKey.length === 65)) {
+      const digest = createHash('sha256').update(testcase.message).digest();
+      const tiny = attempt(() => tinySecp.verify(digest, testcase.publicKey, testcase.signature, true));
+      if (tiny.accepted) assert(tiny.value === nobleOk, 'raw tiny-secp256k1 ECDSA verify oracle', testcase);
+    } else if (info.kind === 'weierstrass' && info.jwkCurve !== undefined &&
+        testcase.signature.length === curve.lengths.signature) {
+      const nodePub = attempt(() => nodePublicKeyFromBytes(info, testcase.publicKey));
+      if (nodePub.accepted && nodePub.value !== undefined) {
+        const nodeOk = attempt(() => nodeVerify(info.nodeHash, testcase.message,
+          { key: nodePub.value, dsaEncoding: 'ieee-p1363' }, testcase.signature));
+        if (nodeOk.accepted) {
+          // Noble enforces lowS by default while OpenSSL accepts high-S too.
+          // Compare OpenSSL against Noble(lowS: false) for exact equivalence!
+          const nobleNoLowS = attempt(() => curve.verify(testcase.signature, testcase.message, testcase.publicKey,
+            { prehash: true, format: 'compact', lowS: false }));
+          if (nobleNoLowS.accepted) {
+            assert(nodeOk.value === nobleNoLowS.value, 'raw Node/OpenSSL ECDSA verify(lowS:false) oracle', testcase);
+          }
+          if (nobleOk) assert(nodeOk.value === true, 'raw Node/OpenSSL ECDSA false-accept check', testcase);
+        }
+      }
+    } else if (info.kind === 'edwards' && info.jwkCurve !== undefined &&
+        testcase.signature.length === curve.lengths.signature &&
+        testcase.publicKey.length === curve.lengths.publicKey) {
+      // Compare strict RFC 8032 (zip215: false) against Node/OpenSSL Ed25519/Ed448.
+      const strictNoble = attempt(() => curve.verify(testcase.signature, testcase.message, testcase.publicKey, { zip215: false }));
+      const nodePub = attempt(() => nodePublicKeyFromBytes(info, testcase.publicKey));
+      if (strictNoble.accepted && nodePub.accepted && nodePub.value !== undefined) {
+        const nodeOk = attempt(() => nodeVerify(null, testcase.message, nodePub.value, testcase.signature));
+        if (nodeOk.accepted) {
+          assert(nodeOk.value === strictNoble.value, 'raw Node/OpenSSL EdDSA strict verify oracle', testcase);
+        }
+      }
+    }
     if (!verified.accepted) return rawOutcome(false);
     assert(typeof verified.value === 'boolean', 'raw signature verification result type', testcase);
     return rawOutcome(verified.value);
@@ -687,7 +870,7 @@ function materializeRawBls(info, testcase) {
   return raw;
 }
 
-function executeRawBls(info, testcase) {
+function executeRawBls(info, testcase, capabilities) {
   const curve = info.curve;
   if (testcase.operation === 'BLS_PrivateToPublic' || testcase.operation === 'BLS_PrivateToPublic_G2') {
     const publicKey = attempt(() => testcase.operation === 'BLS_PrivateToPublic'
@@ -704,13 +887,38 @@ function executeRawBls(info, testcase) {
     });
     if (!verified.accepted) return rawOutcome(false);
     assert(typeof verified.value === 'boolean', 'raw BLS verification result type', testcase);
+    if (verified.value === true && testcase.curve === 'BLS12_381') {
+      // Independent mcl-wasm subgroup & canonical encoding check on accepted key & signature.
+      assert(attempt(() => mclDeserializeBytes('G1', testcase.publicKey)).accepted, 'raw BLS accepted pubkey mcl oracle', testcase);
+      assert(attempt(() => mclDeserializeBytes('G2', testcase.signature)).accepted, 'raw BLS accepted sig mcl oracle', testcase);
+    }
     return rawOutcome(verified.value);
   }
-  const Point = testcase.operation.includes('G2') ? curve.G2.Point : curve.G1.Point;
+  const isG2 = testcase.operation.includes('G2');
+  const Point = isG2 ? curve.G2.Point : curve.G1.Point;
   if (testcase.point !== undefined) {
-    const parsed = attempt(() => Point.fromBytes(testcase.point));
+    const parsed = attempt(() => {
+      const p = Point.fromBytes(testcase.point);
+      if (!p.is0()) p.assertValidity();
+      return p;
+    });
+    if (testcase.curve === 'BLS12_381' && testcase.point.length === (isG2 ? 96 : 48)) {
+      const mclOk = attempt(() => mclDeserializeBytes(isG2 ? 'G2' : 'G1', testcase.point));
+      if (parsed.accepted) {
+        assert(mclOk.accepted, `raw mcl-wasm ${isG2 ? 'G2' : 'G1'} subgroup/encoding oracle`, testcase);
+        equalBytes(parsed.value.toBytes(true), mclOk.value.serialize(), `raw mcl-wasm ${isG2 ? 'G2' : 'G1'} serialize`, testcase);
+      } else if (mclOk.accepted) {
+        // mcl-wasm accepted a canonical compressed point — Noble must also accept it!
+        throw new Error(`Noble rejected valid mcl-wasm ${isG2 ? 'G2' : 'G1'} point for ${testcase.operation}`);
+      }
+    }
+    if (testcase.curve === 'alt_bn128' && capabilities.bn254G2RejectsNonCanonical && isG2 && parsed.accepted && !parsed.value.is0()) {
+      const aff = parsed.value.toAffine();
+      const p = curve.fields.Fp.ORDER;
+      assert(aff.x.c0 < p && aff.x.c1 < p && aff.y.c0 < p && aff.y.c1 < p, 'BN254 G2 canonical coordinates', testcase);
+    }
     if (!parsed.accepted) return rawOutcome(false);
-    parsed.value.assertValidity();
+    if (parsed.value.is0()) return rawOutcome(true, Uint8Array.of(0));
     equalBytes(Point.fromBytes(parsed.value.toBytes(true)).toBytes(true), parsed.value.toBytes(true),
       'raw BLS point codec round-trip', testcase);
     return rawOutcome(true, parsed.value.toBytes(true));
@@ -739,12 +947,468 @@ function executeRawBls(info, testcase) {
   return rawOutcome(true, calculated.value.toBytes(true));
 }
 
+// --- New Protocol Operations (phase: 'protocols') ---
+
+function executeEcdsaDer(curves, testcase) {
+  const info = curves.get(testcase.curve);
+  const curve = info.curve;
+  const offset = testcase.offset ?? 0;
+  const asBuffer = testcase.asBuffer === true;
+  if (testcase.mode === 'raw') {
+    const verified = attempt(() => curve.verify(testcase.signature, testcase.message, testcase.publicKey,
+      { prehash: true, format: 'der', lowS: false }));
+    if (info.jwkCurve !== undefined && verified.accepted) {
+      const nodePub = attempt(() => nodePublicKeyFromBytes(info, testcase.publicKey));
+      if (nodePub.accepted && nodePub.value !== undefined) {
+        const nodeOk = attempt(() => nodeVerify(info.nodeHash, testcase.message,
+          { key: nodePub.value, dsaEncoding: 'der' }, testcase.signature));
+        if (nodeOk.accepted && verified.value === true) {
+          assert(nodeOk.value === true, 'raw DER Node/OpenSSL false-accept check', testcase);
+        }
+      }
+    }
+    return rawOutcome(verified.accepted && verified.value === true);
+  }
+
+  const secret = normalizedSecret(info, testcase.secretA);
+  const secretW = wrapBytes(secret, offset, asBuffer);
+  const msgW = wrapBytes(testcase.message, (offset + 1) & 3, asBuffer);
+  const publicKey = curve.getPublicKey(secretW.view, testcase.uncompressed !== true);
+  const extraEntropy = testcase.extraEntropy === true ? testcase.secretB : undefined;
+  const lowS = testcase.lowS !== false;
+  const derSig = curve.sign(msgW.view, secretW.view, { prehash: true, format: 'der', lowS, extraEntropy });
+  assertUnmodified(secretW, `${info.name} DER sign secret`);
+  assertUnmodified(msgW, `${info.name} DER sign msg`);
+  assertOwnedOutput(derSig, [secretW.view, msgW.view], `${info.name} DER sign`);
+
+  assert(curve.verify(derSig, msgW.view, publicKey, { prehash: true, format: 'der', lowS }), 'DER verify', testcase);
+  assert(!curve.verify(derSig, damagedMessage(testcase.message), publicKey, { prehash: true, format: 'der', lowS }),
+    'DER modified-message rejection', testcase);
+  const damagedSig = Uint8Array.from(derSig);
+  damagedSig[bytesIndex(testcase.secretB, damagedSig.length)] ^= 1;
+  const damagedOk = attempt(() => curve.verify(damagedSig, testcase.message, publicKey, { prehash: true, format: 'der', lowS }));
+  assert(!(damagedOk.accepted && damagedOk.value === true), 'DER modified-signature rejection', testcase);
+
+  // Also test prehash: false with 32/48/66-byte digest
+  const prehashed = createHash(info.nodeHash ?? 'sha256').update(testcase.message).digest();
+  const rawHashSig = curve.sign(prehashed, secret, { prehash: false, format: 'der', lowS });
+  assert(curve.verify(rawHashSig, prehashed, publicKey, { prehash: false, format: 'der', lowS }), 'DER prehash:false verify', testcase);
+
+  const nativeKeys = nodeKeyPair(info, secret, curve.getPublicKey(secret, true));
+  if (nativeKeys !== undefined) {
+    assert(nodeVerify(info.nodeHash, testcase.message, { key: nativeKeys.publicKey, dsaEncoding: 'der' }, derSig),
+      'Node OpenSSL DER verify oracle', testcase);
+    const nodeDerSig = nodeSign(info.nodeHash, testcase.message, { key: nativeKeys.privateKey, dsaEncoding: 'der' });
+    assert(curve.verify(nodeDerSig, testcase.message, publicKey, { prehash: true, format: 'der', lowS: false }),
+      'Node OpenSSL DER sign oracle', testcase);
+  }
+  return derSig;
+}
+
+function executeEddsaVariants(edVariants, testcase, capabilities) {
+  const variant = edVariants.get(testcase.curve);
+  const scheme = variant.scheme;
+  const offset = testcase.offset ?? 0;
+  const asBuffer = testcase.asBuffer === true;
+  const context = testcase.dst;
+  const secretW = wrapBytes(testcase.secretA, offset, asBuffer);
+  const msgW = wrapBytes(testcase.message, (offset + 1) & 3, asBuffer);
+  const ctxW = wrapBytes(context, (offset + 2) & 3, asBuffer);
+  const publicKey = scheme.getPublicKey(secretW.view);
+
+  // ed25519ctx in RFC 8032 requires non-empty context (1..255 bytes); OpenSSL rejects empty context.
+  const effectiveCtx = testcase.curve === 'ed25519ctx' && context.length === 0 ? Uint8Array.of(0x42) : context;
+  const effCtxW = wrapBytes(effectiveCtx, (offset + 2) & 3, asBuffer);
+  if (testcase.curve === 'ed25519ctx' && capabilities.ed25519ctxRejectsEmpty) {
+    assert(!attempt(() => scheme.sign(msgW.view, secretW.view, { context: new Uint8Array(0) })).accepted,
+      'ed25519ctx empty context rejection', testcase);
+  }
+
+  const sig = scheme.sign(msgW.view, secretW.view, { context: effCtxW.view });
+  assertUnmodified(secretW, `${testcase.curve} sign secret`);
+  assertUnmodified(msgW, `${testcase.curve} sign msg`);
+  assertUnmodified(effCtxW, `${testcase.curve} sign context`);
+  assertOwnedOutput(sig, [secretW.view, msgW.view, effCtxW.view], `${testcase.curve} sign`);
+  assert(scheme.verify(sig, msgW.view, publicKey, { context: effCtxW.view }), `${testcase.curve} verify`, testcase);
+  assert(!scheme.verify(sig, damagedMessage(testcase.message), publicKey, { context: effCtxW.view }),
+    `${testcase.curve} damaged message rejection`, testcase);
+  // Different context must fail
+  const altCtx = effectiveCtx.length === 0 ? Uint8Array.of(1) : Uint8Array.from(effectiveCtx, (b, i) => i === 0 ? b ^ 1 : b);
+  assert(!scheme.verify(sig, testcase.message, publicKey, { context: altCtx }),
+    `${testcase.curve} context domain separation`, testcase);
+  const damagedSig = Uint8Array.from(sig);
+  damagedSig[bytesIndex(testcase.secretB, damagedSig.length)] ^= 1;
+  const dOk = attempt(() => scheme.verify(damagedSig, testcase.message, publicKey, { context: effCtxW.view }));
+  assert(!(dOk.accepted && dOk.value === true), `${testcase.curve} damaged sig rejection`, testcase);
+  assertUnmodified(ctxW, `${testcase.curve} original dst`);
+  return sig;
+}
+
+function executePrimeOrderGroup(primeGroups, testcase, capabilities) {
+  const { group, hasher } = primeGroups.get(testcase.curve);
+  const Point = group.Point;
+  const Fn = Point.Fn;
+  const a = bytesToNumber(testcase.secretA) % (Fn.ORDER - 1n) + 1n;
+  const b = bytesToNumber(testcase.secretB) % (Fn.ORDER - 1n) + 1n;
+  const P = Point.BASE.multiply(a);
+  const Q = Point.BASE.multiply(b);
+  assert(P.add(Q).equals(Point.BASE.multiply((a + b) % Fn.ORDER)), `${testcase.curve} add`, testcase);
+  assert(P.subtract(Q).add(Q).equals(P), `${testcase.curve} sub`, testcase);
+  assert(P.add(P.negate()).is0(), `${testcase.curve} neg`, testcase);
+  assert(P.multiply(b).equals(Point.BASE.multiply((a * b) % Fn.ORDER)), `${testcase.curve} mul`, testcase);
+  const enc = P.toBytes();
+  assertOwnedOutput(enc, [], `${testcase.curve} toBytes`);
+  assert(Point.fromBytes(enc).equals(P), `${testcase.curve} codec round-trip`, testcase);
+  assert(Point.fromBytes(Point.ZERO.toBytes()).is0(), `${testcase.curve} identity codec`, testcase);
+  // Hash-to-curve & hash-to-scalar (including DST > 255B via repeated DST when dst is non-empty)
+  const dst = testcase.dst.length > 0 ? testcase.dst : Uint8Array.from(Buffer.from('NOBLE-FUZZ-DST'));
+  const H1 = hasher.hashToCurve(testcase.message, { DST: dst });
+  assert(Point.fromBytes(H1.toBytes()).equals(H1), `${testcase.curve} hashToCurve codec`, testcase);
+  if (typeof hasher.hashToScalar === 'function') {
+    const longDst = new Uint8Array(260).fill(0x41);
+    const s1 = hasher.hashToScalar(testcase.message, { DST: dst });
+    const s2 = hasher.hashToScalar(testcase.message, { DST: longDst });
+    assert(s1 >= 0n && s1 < Fn.ORDER && s2 >= 0n && s2 < Fn.ORDER, `${testcase.curve} hashToScalar range`, testcase);
+  }
+  // Mutated point decoding must either reject or round-trip canonically
+  const mutated = Uint8Array.from(enc);
+  mutated[bytesIndex(testcase.secretB, mutated.length)] ^= 1 << (testcase.secretA[0] & 7);
+  const dec = attempt(() => Point.fromBytes(mutated));
+  if (dec.accepted) {
+    equalBytes(dec.value.toBytes(), mutated, `${testcase.curve} canonical mutated decode`, testcase);
+  }
+  if (capabilities.ristrettoZeroIsSmallOrder && typeof Point.ZERO.isSmallOrder === 'function') {
+    assert(Point.ZERO.isSmallOrder() === true, `${testcase.curve} ZERO.isSmallOrder()`, testcase);
+  }
+  return enc;
+}
+
+function executeHashToCurveAll(hashers, testcase, capabilities) {
+  const entry = hashers.get(testcase.curve);
+  const { hasher, kind } = entry;
+  const offset = testcase.offset ?? 0;
+  const asBuffer = testcase.asBuffer === true;
+  const msgW = wrapBytes(testcase.message, offset, asBuffer);
+  const dst = testcase.dst.length > 0 ? testcase.dst : Uint8Array.from(Buffer.from('NOBLE-H2C-DST'));
+  const dstW = wrapBytes(dst, (offset + 1) & 3, asBuffer);
+  const P = hasher.hashToCurve(msgW.view, { DST: dstW.view });
+  assertUnmodified(msgW, `${testcase.curve} hashToCurve msg`);
+  assertUnmodified(dstW, `${testcase.curve} hashToCurve dst`);
+  if (!P.is0() && typeof P.assertValidity === 'function') P.assertValidity();
+  const P2 = hasher.hashToCurve(testcase.message, { DST: dst });
+  assert(P.equals(P2), `${testcase.curve} hashToCurve determinism`, testcase);
+
+  if (typeof hasher.encodeToCurve === 'function') {
+    const E = hasher.encodeToCurve(msgW.view, { DST: dstW.view });
+    if (!E.is0() && typeof E.assertValidity === 'function') E.assertValidity();
+  }
+  if (capabilities.allowEmptyDST) {
+    const E0 = hasher.hashToCurve(testcase.message, { DST: new Uint8Array(0), allowEmptyDST: true });
+    if (!E0.is0() && typeof E0.assertValidity === 'function') E0.assertValidity();
+    assert(!attempt(() => hasher.hashToCurve(testcase.message, { DST: new Uint8Array(0) })).accepted,
+      `${testcase.curve} empty DST without allowEmptyDST must throw`, testcase);
+  }
+  // Test >255-byte DST (RFC 9380 Section 5.3.3 oversized DST hashing)
+  const bigDst = new Uint8Array(270).fill(0x5a);
+  bigDst[0] = testcase.secretA[0];
+  const Pbig = hasher.hashToCurve(testcase.message, { DST: bigDst });
+  if (!Pbig.is0() && typeof Pbig.assertValidity === 'function') Pbig.assertValidity();
+
+  // Check mapToCurve(u + p) === mapToCurve(u) on Weierstrass (catches ANT-2026-15SXLX0V)
+  if (kind === 'weierstrass' && capabilities.nistMapToCurveModP && typeof hasher.mapToCurve === 'function' && entry.Fp !== undefined) {
+    const u = bytesToNumber(testcase.secretA) % entry.Fp.ORDER;
+    const m1 = hasher.mapToCurve(u);
+    const m2 = hasher.mapToCurve(u + entry.Fp.ORDER);
+    assert(m1.equals(m2), `${testcase.curve} mapToCurve(u + p) invariance`, testcase);
+  }
+  return P.is0() ? Uint8Array.of(0) : P.toBytes(true);
+}
+
+function executeOprf(oprfSuites, testcase, capabilities) {
+  const { suite, weierstrass } = oprfSuites.get(testcase.curve);
+  const rng = deterministicRng(testcase.secretA, testcase.secretB, `oprf:${testcase.curve}`);
+  const offset = testcase.offset ?? 0;
+  const asBuffer = testcase.asBuffer === true;
+  const msgW = wrapBytes(testcase.message, offset, asBuffer);
+  const seed = testcase.secretA.length >= 32 ? testcase.secretA.subarray(0, 32) : numberToBytes(bytesToNumber(testcase.secretA), 32);
+  const keyInfo = testcase.dst.subarray(0, Math.min(32, testcase.dst.length));
+
+  // Mode 0: OPRF
+  const keys = suite.oprf.deriveKeyPair(seed, keyInfo);
+  const { blind, blinded } = suite.oprf.blind(msgW.view, rng);
+  const evaluated = suite.oprf.blindEvaluate(keys.secretKey, blinded);
+  const finalized = suite.oprf.finalize(msgW.view, blind, evaluated);
+  const direct = suite.oprf.evaluate(keys.secretKey, msgW.view);
+  assertUnmodified(msgW, `${testcase.curve} OPRF msg`);
+  equalBytes(finalized, direct, `${testcase.curve} OPRF round-trip`, testcase);
+
+  // Uncompressed point rejection on Weierstrass OPRF (ANT-2026-WUVUSCQY)
+  if (weierstrass !== undefined && capabilities.oprfRejectsUncompressed) {
+    const uncompressed = weierstrass.Point.fromBytes(blinded).toBytes(false);
+    assert(!attempt(() => suite.oprf.blindEvaluate(keys.secretKey, uncompressed)).accepted,
+      `${testcase.curve} OPRF must reject uncompressed point`, testcase);
+  }
+
+  // Mode 1: VOPRF + tampered proof rejection
+  const vkeys = suite.voprf.deriveKeyPair(seed, keyInfo);
+  const vb = suite.voprf.blind(testcase.message, rng);
+  const ve = suite.voprf.blindEvaluate(vkeys.secretKey, vkeys.publicKey, vb.blinded, rng);
+  const vfin = suite.voprf.finalize(testcase.message, vb.blind, ve.evaluated, vb.blinded, vkeys.publicKey, ve.proof);
+  const vdir = suite.voprf.evaluate(vkeys.secretKey, testcase.message);
+  equalBytes(vfin, vdir, `${testcase.curve} VOPRF round-trip`, testcase);
+  const badProof = Uint8Array.from(ve.proof);
+  badProof[bytesIndex(testcase.secretB, badProof.length)] ^= 1;
+  assert(!attempt(() => suite.voprf.finalize(testcase.message, vb.blind, ve.evaluated, vb.blinded, vkeys.publicKey, badProof)).accepted,
+    `${testcase.curve} VOPRF tampered proof rejection`, testcase);
+
+  // Mode 2: POPRF + domain separation
+  const pop = suite.poprf(keyInfo);
+  const pkeys = pop.deriveKeyPair(seed, keyInfo);
+  const pb = pop.blind(testcase.message, pkeys.publicKey, rng);
+  const pe = pop.blindEvaluate(pkeys.secretKey, pb.blinded, rng);
+  const pfin = pop.finalize(testcase.message, pb.blind, pe.evaluated, pb.blinded, pe.proof, pb.tweakedKey);
+  const pdir = pop.evaluate(pkeys.secretKey, testcase.message);
+  equalBytes(pfin, pdir, `${testcase.curve} POPRF round-trip`, testcase);
+  const altInfo = keyInfo.length === 0 ? Uint8Array.of(1) : Uint8Array.from(keyInfo, (x, i) => i === 0 ? x ^ 1 : x);
+  const pAlt = suite.poprf(altInfo).evaluate(pkeys.secretKey, testcase.message);
+  assert(!Buffer.from(pdir).equals(Buffer.from(pAlt)), `${testcase.curve} POPRF info separation`, testcase);
+  return finalized;
+}
+
+function executeFrostSign(frostSuites, testcase, capabilities) {
+  const { suite, nativeCurve } = frostSuites.get(testcase.curve);
+  const rng = deterministicRng(testcase.secretA, testcase.secretB, `frost-sign:${testcase.curve}`);
+  const deal = suite.trustedDealer({ min: 2, max: 3 }, undefined, undefined, rng);
+  const ids = Object.keys(deal.secretShares);
+  const chosen = [ids[0], ids[1 + (testcase.secretA[0] & 1)]];
+  const c0 = suite.commit(deal.secretShares[chosen[0]], rng);
+  const c1 = suite.commit(deal.secretShares[chosen[1]], rng);
+  const comms = [c0.commitments, c1.commitments];
+  const s0 = suite.signShare(deal.secretShares[chosen[0]], deal.public, c0.nonces, comms, testcase.message);
+  const s1 = suite.signShare(deal.secretShares[chosen[1]], deal.public, c1.nonces, comms, testcase.message);
+  // Nonce reuse must fail closed (nonces zeroed in place by signShare)
+  assert(!attempt(() => suite.signShare(deal.secretShares[chosen[0]], deal.public, c0.nonces, comms, testcase.message)).accepted,
+    `${testcase.curve} FROST nonce reuse rejection`, testcase);
+  assert(suite.verifyShare(deal.public, comms, testcase.message, chosen[0], s0), `${testcase.curve} FROST verifyShare 0`, testcase);
+  assert(suite.verifyShare(deal.public, comms, testcase.message, chosen[1], s1), `${testcase.curve} FROST verifyShare 1`, testcase);
+
+  const sig = suite.aggregate(deal.public, comms, testcase.message, { [chosen[0]]: s0, [chosen[1]]: s1 });
+  const groupPub = deal.public.commitments[0];
+  assert(suite.verify(sig, testcase.message, groupPub), `${testcase.curve} FROST verify`, testcase);
+  assert(!suite.verify(sig, damagedMessage(testcase.message), groupPub),
+    `${testcase.curve} FROST damaged message rejection`, testcase);
+
+  // Tampered share must fail aggregate with cheater attribution
+  const badShare = Uint8Array.from(s1);
+  badShare[0] ^= 1;
+  assert(!attempt(() => suite.aggregate(deal.public, comms, testcase.message, { [chosen[0]]: s0, [chosen[1]]: badShare })).accepted,
+    `${testcase.curve} FROST tampered share rejection`, testcase);
+
+  // Tampered signature must return false (and not throw on v2.4+: ANT-2026-USHT3FQU)
+  const badSig = Uint8Array.from(sig);
+  badSig[bytesIndex(testcase.secretB, badSig.length)] ^= 1;
+  const badVer = attempt(() => suite.verify(badSig, testcase.message, groupPub));
+  if (capabilities.frostVerifyNoThrow) {
+    assert(badVer.accepted && badVer.value === false, `${testcase.curve} FROST bad sig returns false`, testcase);
+  } else {
+    assert(!(badVer.accepted && badVer.value === true), `${testcase.curve} FROST bad sig rejected`, testcase);
+  }
+
+  // Native curve interop check where RFC 9591 matches curve's native signature format (Ed25519 / Ed448 / BIP340 Schnorr)
+  if (nativeCurve !== undefined) {
+    const nativePub = testcase.curve === 'secp256k1_schnorr' ? groupPub.subarray(1) : groupPub;
+    assert(nativeCurve.verify(sig, testcase.message, nativePub),
+      `${testcase.curve} FROST native curve verify interop`, testcase);
+  }
+  return sig;
+}
+
+function executeFrostDkg(frostSuites, testcase, capabilities) {
+  const { suite } = frostSuites.get(testcase.curve);
+  const rng = deterministicRng(testcase.secretA, testcase.secretB, `frost-dkg:${testcase.curve}`);
+  const id1 = suite.Identifier.fromNumber(1);
+  const id2 = suite.Identifier.fromNumber(2);
+  const id3 = suite.Identifier.fromNumber(3);
+  const signers = { min: 2, max: 3 };
+  const r1 = [id1, id2, id3].map((id) => suite.DKG.round1(id, signers, undefined, rng));
+  const pubs = r1.map((x) => x.public);
+
+  // Roster-substitution attack check (openvuln high finding, fixed in f685d7b4)
+  if (capabilities.frostDkgRosterCheck) {
+    const id4 = suite.Identifier.fromNumber(4);
+    assert(!attempt(() => suite.DKG.round2(r1[0].secret, [pubs[1], pubs[2]], [id1, id2, id4])).accepted,
+      `${testcase.curve} FROST DKG.round2 roster substitution rejection`, testcase);
+  }
+
+  const r2 = r1.map((x, idx) => suite.DKG.round2(x.secret, pubs.filter((_, j) => j !== idx),
+    capabilities.frostDkgRosterCheck ? [id1, id2, id3] : undefined));
+  const ids = [id1, id2, id3];
+  const r3 = r1.map((x, idx) => suite.DKG.round3(
+    x.secret,
+    pubs.filter((_, j) => j !== idx),
+    r2.filter((_, j) => j !== idx).map((pkg) => pkg[ids[idx]]),
+  ));
+  equalBytes(r3[0].public.commitments[0], r3[1].public.commitments[0], `${testcase.curve} DKG verifyingKey 0==1`, testcase);
+  equalBytes(r3[1].public.commitments[0], r3[2].public.commitments[0], `${testcase.curve} DKG verifyingKey 1==2`, testcase);
+
+  // Sign & verify using the DKG-derived keys!
+  const c0 = suite.commit(r3[0].secret, rng);
+  const c2 = suite.commit(r3[2].secret, rng);
+  const comms = [c0.commitments, c2.commitments];
+  const s0 = suite.signShare(r3[0].secret, r3[0].public, c0.nonces, comms, testcase.message);
+  const s2 = suite.signShare(r3[2].secret, r3[2].public, c2.nonces, comms, testcase.message);
+  const sig = suite.aggregate(r3[0].public, comms, testcase.message, { [id1]: s0, [id3]: s2 });
+  assert(suite.verify(sig, testcase.message, r3[0].public.commitments[0]), `${testcase.curve} DKG threshold sign/verify`, testcase);
+  return sig;
+}
+
+function executeBlsExtended(pairing, testcase, capabilities) {
+  const blsInfo = pairing.get('BLS12_381');
+  const bnInfo = pairing.get('alt_bn128');
+  const bls = blsInfo.curve;
+  const bn = bnInfo.curve;
+  const [a, b] = blsScalars(bls, testcase);
+  const skA = numberToBytes(a, bls.fields.Fr.BYTES);
+  const skB = numberToBytes(b, bls.fields.Fr.BYTES);
+
+  // 1. shortSignatures (48B G1 sigs, 96B G2 pubkeys) + aggregate + verifyBatch
+  const dst = testcase.dst.length > 0 ? testcase.dst : undefined;
+  const ss = bls.shortSignatures;
+  const m1 = ss.hash(testcase.message, dst);
+  const m2 = ss.hash(damagedMessage(testcase.message), dst);
+  const sig1 = ss.sign(m1, skA);
+  const sig2 = ss.sign(m2, skB);
+  const pk1 = ss.getPublicKey(skA);
+  const pk2 = ss.getPublicKey(skB);
+  assert(ss.verify(sig1, m1, pk1), 'BLS shortSignatures verify', testcase);
+  assert(!ss.verify(sig1, m2, pk1), 'BLS shortSignatures wrong-message rejection', testcase);
+  const aggSig = ss.aggregateSignatures([sig1, sig2]);
+  assert(ss.verifyBatch(aggSig, [{ message: m1, publicKey: pk1 }, { message: m2, publicKey: pk2 }]),
+    'BLS shortSignatures verifyBatch', testcase);
+  assert(!ss.verifyBatch(aggSig, [{ message: m2, publicKey: pk1 }, { message: m1, publicKey: pk2 }]),
+    'BLS shortSignatures verifyBatch swapped rejection', testcase);
+
+  // 2. longSignatures verifyBatch + infinity aggregate (f04f026a)
+  const ls = bls.longSignatures;
+  const lm1 = ls.hash(testcase.message, dst);
+  const lm2 = ls.hash(damagedMessage(testcase.message), dst);
+  const lsig1 = ls.sign(lm1, skA);
+  const lsig2 = ls.sign(lm2, skB);
+  const lpk1 = ls.getPublicKey(skA);
+  const lpk2 = ls.getPublicKey(skB);
+  const lagg = ls.aggregateSignatures([lsig1, lsig2]);
+  assert(ls.verifyBatch(lagg, [{ message: lm1, publicKey: lpk1 }, { message: lm2, publicKey: lpk2 }]),
+    'BLS longSignatures verifyBatch', testcase);
+  if (capabilities.blsAggregateInfinity) {
+    assert(ls.aggregatePublicKeys([lpk1, lpk1.negate()]).is0(), 'BLS aggregatePublicKeys P+(-P)==0', testcase);
+    assert(ls.aggregateSignatures([lsig1, lsig1.negate()]).is0(), 'BLS aggregateSignatures S+(-S)==0', testcase);
+  }
+
+  // 3. pairingBatch === product of pairings
+  const P1 = bls.G1.Point.BASE.multiply(a);
+  const P2 = bls.G1.Point.BASE.multiply(b);
+  const Q1 = bls.G2.Point.BASE.multiply(b);
+  const Q2 = bls.G2.Point.BASE.multiply(a);
+  const batch = bls.pairingBatch([{ g1: P1, g2: Q1 }, { g1: P2, g2: Q2 }]);
+  const prod = bls.fields.Fp12.mul(bls.pairing(P1, Q1), bls.pairing(P2, Q2));
+  assert(bls.fields.Fp12.eql(batch, prod), 'BLS12-381 pairingBatch identity', testcase);
+
+  // 4. BN254 G2 clearCofactor & non-canonical coordinate check (ANT-2026-FU4G9TJU, ANT-2026-Y29TLQ9S)
+  if (capabilities.bn254ClearCofactorWorks) {
+    const bnQ = bn.G2.Point.BASE.multiply(a % (bn.fields.Fr.ORDER - 1n) + 1n);
+    const cleared = bnQ.clearCofactor();
+    assert(!cleared.is0(), 'BN254 G2 clearCofactor non-zero on subgroup point', testcase);
+  }
+  if (capabilities.bn254G2RejectsNonCanonical) {
+    const p = bn.fields.Fp.ORDER;
+    const g2 = bn.G2.Point.BASE.toAffine();
+    const badG2 = new Uint8Array(128);
+    badG2.set(numberToBytes(g2.x.c0 + p, 32), 0);
+    badG2.set(numberToBytes(g2.x.c1, 32), 32);
+    badG2.set(numberToBytes(g2.y.c0, 32), 64);
+    badG2.set(numberToBytes(g2.y.c1, 32), 96);
+    assert(!attempt(() => bn.G2.Point.fromBytes(badG2)).accepted, 'BN254 G2 non-canonical coord rejection', testcase);
+  }
+  return aggSig.toBytes(true);
+}
+
+function executePoseidonFft(poseidonState, testcase) {
+  const { poseidonFn, poseidonSpongeFn, fftMod, Fr } = poseidonState;
+  const a = bytesToNumber(testcase.secretA) % Fr.ORDER;
+  const b = bytesToNumber(testcase.secretB) % Fr.ORDER;
+  const c = bytesToNumber(testcase.message) % Fr.ORDER;
+  const p1 = poseidonFn([a, b, c]);
+  const p2 = poseidonFn([a, b, c]);
+  assert(p1.length === 3 && p1.every((v, i) => v === p2[i] && v >= 0n && v < Fr.ORDER), 'Poseidon determinism & range', testcase);
+
+  // Sponge absorb/squeeze determinism
+  const sp1 = poseidonSpongeFn();
+  const sp2 = poseidonSpongeFn();
+  sp1.absorb([a, b]);
+  sp1.absorb([c]);
+  sp2.absorb([a, b, c]);
+  const sq1 = sp1.squeeze(2);
+  const sq2 = sp2.squeeze(2);
+  assert(sq1.length === 2 && sq1.every((v, i) => v === sq2[i]), 'PoseidonSponge chunk invariance', testcase);
+
+  // FFT direct/inverse round-trip (size 8 over BN254 Fr)
+  const poly = [a, b, c, (a + b) % Fr.ORDER, (a * b) % Fr.ORDER, (b + c) % Fr.ORDER, 1n, 0n];
+  const transformed = fftMod.direct(poly);
+  const recovered = fftMod.inverse(transformed);
+  assert(recovered.length === poly.length && recovered.every((v, i) => v === poly[i]), 'FFT direct/inverse round-trip', testcase);
+  return numberToBytes(p1[0], 32);
+}
+
+async function executeWebCryptoCurve(webcryptoInfo, curves, testcase, capabilities) {
+  const { wc, pureName, kind } = webcryptoInfo.get(testcase.curve);
+  const pure = curves.get(pureName).curve;
+  const keys = await wc.keygen();
+  if (kind === 'weierstrass' || kind === 'edwards') {
+    const pubFromSk = await wc.getPublicKey(keys.secretKey);
+    equalBytes(pubFromSk, keys.publicKey, `WebCrypto ${testcase.curve} getPublicKey`, testcase);
+    if (capabilities.webcryptoJwkClean) {
+      const jwkPub = await wc.getPublicKey(keys.secretKey, { formatPub: 'jwk' });
+      assert(jwkPub.d === undefined, `WebCrypto ${testcase.curve} JWK public key must not leak d`, testcase);
+      // Also test JWK -> JWK getPublicKey path (ANT-2026-L5Y586SH)
+      const jwkSec = await wc.utils.convertSecretKey(keys.secretKey, 'pkcs8', 'jwk');
+      const jwkPubFromJwk = await wc.getPublicKey(jwkSec, { formatSec: 'jwk', formatPub: 'jwk' });
+      assert(jwkPubFromJwk.d === undefined, `WebCrypto ${testcase.curve} JWK->JWK public key must not leak d`, testcase);
+    }
+    const rawPub = await wc.utils.convertPublicKey(keys.publicKey, 'spki', 'raw');
+    const sig = await wc.sign(testcase.message, keys.secretKey);
+    assert(await wc.verify(sig, testcase.message, keys.publicKey), `WebCrypto ${testcase.curve} verify`, testcase);
+    assert(!(await wc.verify(sig, damagedMessage(testcase.message), keys.publicKey)),
+      `WebCrypto ${testcase.curve} modified-message rejection`, testcase);
+    // Cross-verify against pure-JS noble-curves!
+    const pureOpts = kind === 'weierstrass' ? { prehash: true, format: 'compact', lowS: false } : undefined;
+    assert(pure.verify(sig, testcase.message, rawPub, pureOpts),
+      `WebCrypto ${testcase.curve} -> pure-JS verify interop`, testcase);
+    // Pure-JS sign -> WebCrypto verify!
+    const pureSec = normalizedSecret(curves.get(pureName), testcase.secretA);
+    const pureRawPub = kind === 'weierstrass' ? pure.getPublicKey(pureSec, false) : pure.getPublicKey(pureSec);
+    const pureSig = pure.sign(testcase.message, pureSec, kind === 'weierstrass' ? { prehash: true, format: 'compact' } : undefined);
+    assert(await wc.verify(pureSig, testcase.message, pureRawPub, { formatPub: 'raw' }),
+      `pure-JS -> WebCrypto ${testcase.curve} verify interop`, testcase);
+    return sig;
+  }
+  // Montgomery ECDH (x25519 / x448)
+  const rawPub = await wc.utils.convertPublicKey(keys.publicKey, 'spki', 'raw');
+  const peer = pure.keygen(testcase.secretA);
+  const sharedWc = await wc.getSharedSecret(keys.secretKey, peer.publicKey, { formatPub: 'raw' });
+  const sharedPure = pure.getSharedSecret(peer.secretKey, rawPub);
+  equalBytes(sharedWc, sharedPure, `WebCrypto ${testcase.curve} ECDH interop`, testcase);
+  return sharedWc;
+}
+
 export async function createCurvesTarget(sourceDirectory) {
   const load = await packageImporter('@noble/curves', sourceDirectory);
-  const [secp, nist, ed25519Module, ed448Module, misc, blsModule, bnModule, ffBn128] = await Promise.all([
+  const [secp, nist, ed25519Module, ed448Module, misc, blsModule, bnModule, wcModule, poseidonModule, fftModule, ffBn128] = await Promise.all([
     load('secp256k1.js'), load('nist.js'), load('ed25519.js'), load('ed448.js'), load('misc.js'),
-    load('bls12-381.js'), load('bn254.js'), buildBn128(true),
+    load('bls12-381.js'), load('bn254.js'), load('webcrypto.js'),
+    load('abstract/poseidon.js'), load('abstract/fft.js'), buildBn128(true),
   ]);
+
+  // Startup KATs
   equalBytes(ed25519Module.ristretto255.Point.BASE.toBytes(),
     Uint8Array.from(Buffer.from('e2f2ae0a6abc4e71a884a961c500515f58e30b6aa582dd8db6a65945e08d2d76', 'hex')),
     'Ristretto255 base-point encoding known answer', { operation: 'startup', curve: 'ristretto255' });
@@ -765,8 +1429,81 @@ export async function createCurvesTarget(sourceDirectory) {
       '715c01566993d4469805df3e1f29b536481a832bf2751b6908faed6776d062d585521889232999d72b679d6e38bb5cfff',
       'hex')),
     'BLS12-381 G2 hash-to-curve known answer', { operation: 'startup', curve: 'BLS12_381' });
+
   await mcl.init(mcl.BLS12_381);
   mcl.setETHserialization(true);
+
+  // Feature-detect post-2.3.0 capabilities so both pinned 2.3.0 and local 2.4.0+ work cleanly
+  const isV24Plus = attempt(() => nist.p256_hasher.hashToCurve(emptyMessage, { DST: emptyMessage, allowEmptyDST: true })).accepted;
+  const blsAggregateInfinity = attempt(() => blsModule.bls12_381.longSignatures.aggregatePublicKeys([
+    blsModule.bls12_381.G1.Point.BASE,
+    blsModule.bls12_381.G1.Point.BASE.negate(),
+  ]).is0()).value === true;
+  const oprfRejectsUncompressed = (() => {
+    const k = nist.p256_oprf.oprf.deriveKeyPair(new Uint8Array(32).fill(1), new Uint8Array());
+    const { blinded } = nist.p256_oprf.oprf.blind(Uint8Array.of(1), deterministicRng(new Uint8Array(32).fill(2), new Uint8Array(32).fill(3), 'p'));
+    const unc = nist.p256.Point.fromBytes(blinded).toBytes(false);
+    return !attempt(() => nist.p256_oprf.oprf.blindEvaluate(k.secretKey, unc)).accepted;
+  })();
+  const frostVerifyNoThrow = (() => {
+    const deal = ed25519Module.ed25519_FROST.trustedDealer({ min: 2, max: 2 }, undefined, undefined,
+      deterministicRng(new Uint8Array(32).fill(4), new Uint8Array(32).fill(5), 'fv'));
+    const r = attempt(() => ed25519Module.ed25519_FROST.verify(new Uint8Array(64).fill(0xff), Uint8Array.of(1), deal.public.commitments[0]));
+    return r.accepted && r.value === false;
+  })();
+  const frostDkgRosterCheck = (() => {
+    const f = nist.p256_FROST;
+    const rng = deterministicRng(new Uint8Array(32).fill(6), new Uint8Array(32).fill(7), 'dkg');
+    const a = f.DKG.round1(f.Identifier.fromNumber(1), { min: 2, max: 2 }, undefined, rng);
+    const b = f.DKG.round1(f.Identifier.fromNumber(2), { min: 2, max: 2 }, undefined, rng);
+    return !attempt(() => f.DKG.round2(a.secret, [b.public], [f.Identifier.fromNumber(1), f.Identifier.fromNumber(3)])).accepted;
+  })();
+  const bn254ClearCofactorWorks = attempt(() => bnModule.bn254.G2.Point.BASE.clearCofactor()).accepted;
+  const bn254G2RejectsNonCanonical = (() => {
+    const p = bnModule.bn254.fields.Fp.ORDER;
+    const g2 = bnModule.bn254.G2.Point.BASE.toAffine();
+    const bad = new Uint8Array(128);
+    bad.set(numberToBytes(g2.x.c0 + p, 32), 0);
+    bad.set(numberToBytes(g2.x.c1, 32), 32);
+    bad.set(numberToBytes(g2.y.c0, 32), 64);
+    bad.set(numberToBytes(g2.y.c1, 32), 96);
+    return !attempt(() => bnModule.bn254.G2.Point.fromBytes(bad)).accepted;
+  })();
+  const nistMapToCurveModP = attempt(() => {
+    const p = nist.p256.Point.Fp.ORDER;
+    return nist.p256_hasher.mapToCurve(1n).equals(nist.p256_hasher.mapToCurve(1n + p));
+  }).value === true;
+  const ed25519ctxRejectsEmpty = !attempt(() => ed25519Module.ed25519ctx.sign(
+    Uint8Array.of(1), new Uint8Array(32).fill(9), { context: new Uint8Array(0) })).accepted;
+  const ristrettoZeroIsSmallOrder = typeof ed25519Module.ristretto255.Point.ZERO.isSmallOrder === 'function'
+    && ed25519Module.ristretto255.Point.ZERO.isSmallOrder() === true;
+  const webcryptoJwkClean = isV24Plus;
+
+  // On v2.4+ builds, enforce that critical audit fixes do not regress at startup!
+  if (isV24Plus) {
+    assert(blsAggregateInfinity, 'v2.4+ BLS aggregate infinity capability', { operation: 'startup', curve: 'BLS12_381' });
+    assert(oprfRejectsUncompressed, 'v2.4+ OPRF compressed-only capability', { operation: 'startup', curve: 'secp256r1' });
+    assert(frostVerifyNoThrow, 'v2.4+ FROST verify no-throw capability', { operation: 'startup', curve: 'ed25519' });
+    assert(frostDkgRosterCheck, 'v2.4+ FROST DKG roster check capability', { operation: 'startup', curve: 'secp256r1' });
+    assert(bn254G2RejectsNonCanonical, 'v2.4+ BN254 G2 canonical check capability', { operation: 'startup', curve: 'alt_bn128' });
+    assert(bn254ClearCofactorWorks, 'v2.4+ BN254 G2 clearCofactor capability', { operation: 'startup', curve: 'alt_bn128' });
+    assert(nistMapToCurveModP, 'v2.4+ NIST mapToCurve(u+p) capability', { operation: 'startup', curve: 'secp256r1' });
+  }
+
+  const capabilities = Object.freeze({
+    allowEmptyDST: isV24Plus,
+    blsAggregateInfinity,
+    oprfRejectsUncompressed,
+    frostVerifyNoThrow,
+    frostDkgRosterCheck,
+    bn254ClearCofactorWorks,
+    bn254G2RejectsNonCanonical,
+    nistMapToCurveModP,
+    ed25519ctxRejectsEmpty,
+    ristrettoZeroIsSmallOrder,
+    webcryptoJwkClean,
+  });
+
   const definitions = [
     ['secp256k1', secp.secp256k1, 'weierstrass', 'secp256k1', 'secp256k1', 'sha256'],
     ['secp256r1', nist.p256, 'weierstrass', 'prime256v1', 'P-256', 'sha256'],
@@ -788,17 +1525,104 @@ export async function createCurvesTarget(sourceDirectory) {
     ['BLS12_381', { name: 'BLS12_381', curve: blsModule.bls12_381 }],
     ['alt_bn128', { name: 'alt_bn128', curve: bnModule.bn254, wasm: ffBn128 }],
   ]);
+
+  const edVariants = new Map([
+    ['ed25519ctx', { scheme: ed25519Module.ed25519ctx, secretLength: 32 }],
+    ['ed25519ph', { scheme: ed25519Module.ed25519ph, secretLength: 32 }],
+    ['ed448ph', { scheme: ed448Module.ed448ph, secretLength: 57 }],
+  ]);
+
+  const primeGroups = new Map([
+    ['ristretto255', { group: ed25519Module.ristretto255, hasher: ed25519Module.ristretto255_hasher, secretLength: 32 }],
+    ['decaf448', { group: ed448Module.decaf448, hasher: ed448Module.decaf448_hasher, secretLength: 56 }],
+  ]);
+
+  const hashers = new Map([
+    ['secp256k1', { hasher: secp.secp256k1_hasher, kind: 'weierstrass', Fp: secp.secp256k1.Point.Fp }],
+    ['secp256r1', { hasher: nist.p256_hasher, kind: 'weierstrass', Fp: nist.p256.Point.Fp }],
+    ['secp384r1', { hasher: nist.p384_hasher, kind: 'weierstrass', Fp: nist.p384.Point.Fp }],
+    ['secp521r1', { hasher: nist.p521_hasher, kind: 'weierstrass', Fp: nist.p521.Point.Fp }],
+    ['ed25519', { hasher: ed25519Module.ed25519_hasher, kind: 'edwards' }],
+    ['ed448', { hasher: ed448Module.ed448_hasher, kind: 'edwards' }],
+    ['ristretto255', { hasher: ed25519Module.ristretto255_hasher, kind: 'prime' }],
+    ['decaf448', { hasher: ed448Module.decaf448_hasher, kind: 'prime' }],
+    ['BLS12_381', { hasher: blsModule.bls12_381.G1, kind: 'bls' }],
+  ]);
+
+  const oprfSuites = new Map([
+    ['secp256r1', { suite: nist.p256_oprf, weierstrass: nist.p256 }],
+    ['secp384r1', { suite: nist.p384_oprf, weierstrass: nist.p384 }],
+    ['secp521r1', { suite: nist.p521_oprf, weierstrass: nist.p521 }],
+    ['ristretto255', { suite: ed25519Module.ristretto255_oprf }],
+    ['decaf448', { suite: ed448Module.decaf448_oprf }],
+  ]);
+
+  const frostSuites = new Map([
+    ['secp256k1', { suite: secp.secp256k1_FROST }],
+    ['secp256k1_schnorr', { suite: secp.schnorr_FROST, nativeCurve: secp.schnorr }],
+    ['secp256r1', { suite: nist.p256_FROST }],
+    ['ed25519', { suite: ed25519Module.ed25519_FROST, nativeCurve: ed25519Module.ed25519 }],
+    ['ristretto255', { suite: ed25519Module.ristretto255_FROST }],
+    ['ed448', { suite: ed448Module.ed448_FROST, nativeCurve: ed448Module.ed448 }],
+  ]);
+
+  const bnFr = bnModule.bn254.fields.Fr;
+  const poseidonCfg = {
+    t: 3,
+    roundsFull: 8,
+    roundsPartial: 57,
+    sboxPower: 5,
+    Fp: bnFr,
+    mds: [[1n, 2n, 3n], [2n, 3n, 1n], [3n, 1n, 2n]],
+    roundConstants: Array.from({ length: 65 }, (_, r) => [BigInt(r * 3 + 1), BigInt(r * 3 + 2), BigInt(r * 3 + 3)]),
+  };
+  const poseidonState = {
+    Fr: bnFr,
+    poseidonFn: poseidonModule.poseidon(poseidonCfg),
+    poseidonSpongeFn: poseidonModule.poseidonSponge({ ...poseidonCfg, rate: 2, capacity: 1 }),
+    fftMod: fftModule.FFT(fftModule.rootsOfUnity(bnFr, 191n), bnFr),
+  };
+
+  const webcryptoCandidates = [
+    ['secp256r1', wcModule.p256, 'secp256r1', 'weierstrass'],
+    ['secp384r1', wcModule.p384, 'secp384r1', 'weierstrass'],
+    ['secp521r1', wcModule.p521, 'secp521r1', 'weierstrass'],
+    ['ed25519', wcModule.ed25519, 'ed25519', 'edwards'],
+    ['ed448', wcModule.ed448, 'ed448', 'edwards'],
+    ['x25519', wcModule.x25519, 'x25519', 'montgomery'],
+    ['x448', wcModule.x448, 'x448', 'montgomery'],
+  ];
+  const webcryptoInfo = new Map();
+  for (const [name, wc, pureName, kind] of webcryptoCandidates) {
+    if (wc && typeof wc.isSupported === 'function' && await wc.isSupported()) {
+      webcryptoInfo.set(name, { wc, pureName, kind });
+    }
+  }
+
   return {
     curves,
     pairing,
+    capabilities,
+    webcryptoCurves: [...webcryptoInfo.keys()],
     descriptors: [...curves.values()].map(({ name, kind, secretLength }) => ({ name, kind, secretLength })),
     materializeRaw(testcase) {
       if (testcase.operation.startsWith('BLS_')) return materializeRawBls(pairing.get(testcase.curve), testcase);
       return materializeRawCurve(curves, testcase);
     },
     execute(testcase) {
+      if (testcase.operation === 'ECDSA_DER') return executeEcdsaDer(curves, testcase);
+      if (testcase.operation === 'EdDSA_Variants') return executeEddsaVariants(edVariants, testcase, capabilities);
+      if (testcase.operation === 'PrimeOrderGroup') return executePrimeOrderGroup(primeGroups, testcase, capabilities);
+      if (testcase.operation === 'HashToCurve_All') return executeHashToCurveAll(hashers, testcase, capabilities);
+      if (testcase.operation === 'OPRF_RoundTrip') return executeOprf(oprfSuites, testcase, capabilities);
+      if (testcase.operation === 'FROST_Sign') return executeFrostSign(frostSuites, testcase, capabilities);
+      if (testcase.operation === 'FROST_DKG') return executeFrostDkg(frostSuites, testcase, capabilities);
+      if (testcase.operation === 'BLS_Extended') return executeBlsExtended(pairing, testcase, capabilities);
+      if (testcase.operation === 'Poseidon_FFT') return executePoseidonFft(poseidonState, testcase);
+      if (testcase.operation === 'WebCrypto_Curve') return executeWebCryptoCurve(webcryptoInfo, curves, testcase, capabilities);
+
       if (testcase.operation.startsWith('BLS_') || testcase.operation.startsWith('BignumCalc_')) {
-        if (testcase.mode === 'raw') return executeRawBls(pairing.get(testcase.curve), testcase);
+        if (testcase.mode === 'raw') return executeRawBls(pairing.get(testcase.curve), testcase, capabilities);
         return blsOperation(pairing.get(testcase.curve), testcase);
       }
       if (testcase.mode === 'raw') return executeRawCurve(curves, testcase);

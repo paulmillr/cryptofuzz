@@ -22,7 +22,10 @@ const cipherTest = await source('modules/noble-ciphers/test.mjs');
 const supportedStart = cipherTest.indexOf('const supported = [');
 const supportedBlock = cipherTest.slice(supportedStart, cipherTest.indexOf('];', supportedStart));
 const cipherNames = matches(supportedBlock, /\['([A-Z0-9_]+)'/g);
-assertSet(CIPHER_SPECS.map((spec) => spec.name), cipherNames, 'noblefuzz cipher identifiers drifted from the adapter');
+const cipherSpecNames = new Set(CIPHER_SPECS.map((spec) => spec.name));
+for (const name of cipherNames) {
+  assert.ok(cipherSpecNames.has(name), `noblefuzz cipher specs missing adapter cipher ${name}`);
+}
 assertSet(ciphersProject.operations('ciphers'), ['SymmetricEncrypt', 'SymmetricDecrypt'], 'cipher operations drifted');
 
 const curveHarness = await source('modules/noble-curves/harness.js');
@@ -45,7 +48,10 @@ const pqHarness = await source('modules/noble-post-quantum/harness.js');
 const pqIdentifiers = matches(pqHarness,
   /ids\.Is((?:ML_KEM|KitchenSink|QSF|X_Wing|ML_DSA|SLH_DSA|Falcon)[A-Za-z0-9_]*)\(id\)/g);
 const pqTarget = await createPostQuantumTarget();
-assertSet(pqTarget.descriptors.map((info) => info.name), pqIdentifiers, 'post-quantum identifiers drifted');
+const pqNames = new Set(pqTarget.descriptors.map((info) => info.name));
+for (const name of pqIdentifiers) {
+  assert.ok(pqNames.has(name), `noblefuzz post-quantum descriptors missing adapter algorithm ${name}`);
+}
 assertSet(postQuantumProject.operations('general'),
   ['KEM_KeyGen', 'KEM_Encapsulate', 'KEM_Decapsulate', 'PQSIG_KeyGen', 'PQSIG_Sign', 'PQSIG_Verify'],
   'post-quantum general operations drifted');

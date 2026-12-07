@@ -1,8 +1,14 @@
-import { caseFeatures, generateCase, mutateCase, PHASE_OPERATIONS, seedCases, validateCase } from '../cases.mjs';
+import {
+  caseFeatures,
+  chooseOperation,
+  generateCase,
+  mutateCase,
+  PHASE_OPERATIONS,
+  seedCases,
+  validateCase,
+} from '../cases.mjs';
 import { createTarget } from '../target.mjs';
 import { executeCase } from '../verifier.mjs';
-
-const KDF_OPERATION_BAG = ['HMAC', 'HMAC', 'HMAC', 'HMAC', 'HKDF', 'HKDF', 'PBKDF2', 'PBKDF2', 'Scrypt'];
 
 export const hashesProject = {
   name: 'noble-hashes',
@@ -12,10 +18,7 @@ export const hashesProject = {
   operations(phase) {
     return PHASE_OPERATIONS[phase];
   },
-  chooseOperation(phase, prng) {
-    if (phase === 'kdfs') return prng.pick(KDF_OPERATION_BAG);
-    return PHASE_OPERATIONS[phase]?.[0];
-  },
+  chooseOperation,
   generateCase(phase, prng, target, maxLength, operation) {
     return generateCase(phase, prng, target.algorithms, maxLength, operation);
   },
@@ -29,9 +32,14 @@ export const hashesProject = {
   caseFeatures,
   executeCase,
   sampleMask(phase) {
-    return phase === 'digest' ? 255 : phase === 'kdfs' ? 15 : 0;
+    if (phase === 'digest') return 255;
+    if (phase === 'argon2') return 0;
+    return 15;
   },
   yieldInterval(phase) {
-    return phase === 'digest' ? 4096 : phase === 'kdfs' ? 32 : 1;
+    if (phase === 'digest') return 4096;
+    if (phase === 'addons' || phase === 'stateful') return 64;
+    if (phase === 'kdfs') return 32;
+    return 1;
   },
 };

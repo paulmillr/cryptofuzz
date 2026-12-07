@@ -141,6 +141,7 @@ export async function runEngine(options) {
     bootstrap = true,
     coverageEvery,
     coverageSeconds,
+    idleSeconds,
     guidance = false,
   } = options;
   const normalizedSeed = normalizeSeed(seed);
@@ -187,6 +188,8 @@ export async function runEngine(options) {
     importedCorpus: 0,
     coverageEvery: coverageEvery ?? null,
     coverageSeconds: coverageSeconds ?? null,
+    idleSeconds: idleSeconds ?? null,
+    idleStopped: false,
     coverageSamples: 0,
     coverageFeatures: 0,
     guidanceCases: 0,
@@ -219,11 +222,20 @@ export async function runEngine(options) {
     const execute = () => {
       if (guidanceRuntime === undefined) return project.executeCase(target, testcase);
       guidanceRuntime.tracker.begin();
+      let output;
       try {
-        return project.executeCase(target, testcase);
-      } finally {
+        output = project.executeCase(target, testcase);
+      } catch (error) {
         guidanceCoverage = guidanceRuntime.tracker.finish();
+        throw error;
       }
+      if (output !== null && (typeof output === 'object' || typeof output === 'function') && typeof output.then === 'function') {
+        return output.finally(() => {
+          guidanceCoverage = guidanceRuntime.tracker.finish();
+        });
+      }
+      guidanceCoverage = guidanceRuntime.tracker.finish();
+      return output;
     };
     try {
       if (sampleCoverage) {
@@ -233,6 +245,9 @@ export async function runEngine(options) {
         stats.coverageSamples++;
       } else {
         result = execute();
+        if (result !== null && (typeof result === 'object' || typeof result === 'function') && typeof result.then === 'function') {
+          result = await result;
+        }
       }
     } catch (error) {
       const filename = await saveFailure(
@@ -254,7 +269,16 @@ export async function runEngine(options) {
           : '(paste this block via stdin)'} --source-dir <noble checkout>`,
         `  testcase: ${serialized.length > 4096 ? `${serialized.slice(0, 4096)}… (${serialized.length} chars, see reproducer file)` : serialized}`,
       ].join('\n');
-      error.message = `${error.message}; reproducer: ${filename}`;
+      const nextMessage = `${error.message}; reproducer: ${filename}`;
+      try {
+        error.message = nextMessage;
+      } catch {
+        try {
+          Object.defineProperty(error, 'message', { value: nextMessage, configurable: true, writable: true });
+        } catch {
+          // Some host exceptions (e.g. non-configurable DOMException) cannot redefine message.
+        }
+      }
       if (typeof error.stack === 'string') error.stack += details;
       else console.error(details);
       await closeRuntimes(true);
@@ -272,6 +296,7 @@ export async function runEngine(options) {
     const capturedCoverage = [...inspectorCoverage, ...guidanceCoverage];
     const names = caseFeatureNames(testcase, target, project, result, capturedCoverage);
     const newFeatures = addFeatures(features, names);
+    if (saveOnFeature && newFeatures.length > 0) lastFeatureAt = performance.now();
     corpus.setFeatures(testcase, names);
     const ownedFeatures = saveOnFeature ? await coordinator.claim(newFeatures) : [];
     if (saveOnFeature && ownedFeatures.length > 0) {
@@ -287,6 +312,7 @@ export async function runEngine(options) {
     return names;
   };
 
+  let lastFeatureAt = start;
   if (bootstrap) {
     for (const testcase of existing) await runOne(testcase, false);
     for (const testcase of project.seedCases(phase, prng, target, maxLength)) {
@@ -305,6 +331,7 @@ export async function runEngine(options) {
   }
   coordinator.sync([...features]);
 
+  lastFeatureAt = performance.now();
   const desiredRuns = runLimit === undefined ? Infinity : stats.runs + runLimit;
   let nextStatus = start + 10_000;
   let nextYield = stats.runs + project.yieldInterval(phase);
@@ -369,12 +396,16 @@ export async function runEngine(options) {
       stats.importedCorpus += imported.length;
       for (const testcase of imported) {
         const names = caseFeatureNames(testcase, target, project);
-        addFeatures(features, names);
+        if (addFeatures(features, names).length > 0) lastFeatureAt = performance.now();
         corpus.setFeatures(testcase, names);
       }
       nextCorpusRefresh = stats.runs + corpusRefreshRuns;
     }
     const now = performance.now();
+    if (idleSeconds !== undefined && stats.runs > 0 && now - lastFeatureAt >= idleSeconds * 1000) {
+      stats.idleStopped = true;
+      break;
+    }
     if (!quiet && now >= nextStatus) {
       const elapsed = (now - start) / 1000;
       console.log(`# ${phase}: ${stats.runs} runs, ${(stats.runs / Math.max(elapsed, 0.001)).toFixed(0)}/s, ${features.size} features, ${corpus.entries.length} corpus`);
@@ -411,7 +442,10 @@ export async function replayCases(options) {
   let runs = 0;
   for (const testcase of options.cases) {
     project.validateCase(testcase, options.maxLength, options.phase);
-    project.executeCase(target, testcase);
+    const result = project.executeCase(target, testcase);
+    if (result !== null && (typeof result === 'object' || typeof result === 'function') && typeof result.then === 'function') {
+      await result;
+    }
     runs++;
   }
   return runs;

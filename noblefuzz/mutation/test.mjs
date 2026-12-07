@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { mutations, repositories } from './mutations.mjs';
 
-const validPhases = new Set(['digest', 'kdfs', 'argon2', 'ciphers', 'fast', 'pairing', 'general', 'slh-dsa']);
+const validPhases = new Set(['digest', 'addons', 'kdfs', 'argon2', 'stateful', 'ciphers', 'fast', 'protocols', 'pairing', 'general', 'slh-dsa']);
 const identities = new Set();
 
 for (const project of Object.keys(repositories)) {

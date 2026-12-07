@@ -10,11 +10,19 @@ function repairDependentFields(testcase, field) {
   if (field === 'message' && Array.isArray(testcase.chunks)) testcase.chunks = [testcase.message.length];
 }
 
-export function minimizeFailure(project, target, original, maxLength, phase) {
+async function runMaybeAsync(call) {
+  const result = call();
+  if (result !== null && (typeof result === 'object' || typeof result === 'function') && typeof result.then === 'function') {
+    return await result;
+  }
+  return result;
+}
+
+export async function minimizeFailure(project, target, original, maxLength, phase) {
   project.validateCase(original, maxLength, phase);
   let identity;
   try {
-    project.executeCase(target, original);
+    await runMaybeAsync(() => project.executeCase(target, original));
   } catch (error) {
     identity = failureIdentity(error);
   }
@@ -24,11 +32,11 @@ export function minimizeFailure(project, target, original, maxLength, phase) {
   delete testcase.coverage;
   let attempts = 0;
   let reductions = 0;
-  const reproduces = (candidate) => {
+  const reproduces = async (candidate) => {
     attempts++;
     try {
       project.validateCase(candidate, maxLength, phase);
-      project.executeCase(target, candidate);
+      await runMaybeAsync(() => project.executeCase(target, candidate));
       return false;
     } catch (error) {
       // Invalid candidates are mutations of the reducer rather than target
@@ -41,8 +49,8 @@ export function minimizeFailure(project, target, original, maxLength, phase) {
       return failureIdentity(error) === identity;
     }
   };
-  const accept = (candidate) => {
-    if (!reproduces(candidate)) return false;
+  const accept = async (candidate) => {
+    if (!(await reproduces(candidate))) return false;
     testcase = candidate;
     reductions++;
     return true;
@@ -61,7 +69,7 @@ export function minimizeFailure(project, target, original, maxLength, phase) {
           ...testcase[field].subarray(Math.min(length, start + chunk)),
         ]);
         repairDependentFields(candidate, field);
-        if (accept(candidate)) {
+        if (await accept(candidate)) {
           granularity = Math.max(2, granularity - 1);
           reduced = true;
           break;
@@ -74,13 +82,13 @@ export function minimizeFailure(project, target, original, maxLength, phase) {
     if (testcase[field].length > 0) {
       const candidate = cloneCase(testcase);
       candidate[field].fill(0);
-      accept(candidate);
+      await accept(candidate);
     }
     for (let index = 0; index < testcase[field].length; index++) {
       if (testcase[field][index] === 0) continue;
       const candidate = cloneCase(testcase);
       candidate[field][index] = 0;
-      accept(candidate);
+      await accept(candidate);
     }
   }
 
@@ -89,7 +97,7 @@ export function minimizeFailure(project, target, original, maxLength, phase) {
       if (value >= testcase[field]) continue;
       const candidate = cloneCase(testcase);
       candidate[field] = value;
-      accept(candidate);
+      await accept(candidate);
     }
   }
 
@@ -105,13 +113,13 @@ export function minimizeFailure(project, target, original, maxLength, phase) {
   };
 }
 
-export function reduceCorpus(project, target, cases, maxLength, phase) {
+export async function reduceCorpus(project, target, cases, maxLength, phase) {
   const unique = new Map();
   for (const testcase of cases) {
     project.validateCase(testcase, maxLength, phase);
     const serialized = encodeCase(testcase);
     if (unique.has(serialized)) continue;
-    const result = project.executeCase(target, testcase);
+    const result = await runMaybeAsync(() => project.executeCase(target, testcase));
     const recordedCoverage = testcase.coverage ?? [];
     if (!Array.isArray(recordedCoverage) || recordedCoverage.some((feature) => typeof feature !== 'string')) {
       throw new Error('invalid recorded coverage metadata');

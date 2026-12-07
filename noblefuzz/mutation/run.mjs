@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from 'node:child_process';
-import { cp, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, cp, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -77,8 +77,24 @@ const report = {
   baselines: [],
   mutations: [],
 };
+async function resolveProjectRoot(cloneRoot, project) {
+  const candidates = [
+    path.join(cloneRoot, repositories[project]),
+    path.join(cloneRoot, repositories[project].replace(/^noble-/, '')),
+  ];
+  for (const candidate of candidates) {
+    try {
+      await access(path.join(candidate, 'package.json'));
+      return candidate;
+    } catch {
+      // try next candidate
+    }
+  }
+  return candidates[0];
+}
+
 for (const project of new Set(selected.map((item) => item.project))) {
-  const root = path.join(cloneRoot, repositories[project]);
+  const root = await resolveProjectRoot(cloneRoot, project);
   const manifest = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
   const commit = await gitCommit(root);
   report.projects[project] = { root, package: manifest.name, version: manifest.version, commit };
@@ -93,9 +109,15 @@ for (const item of selected) {
   }
 }
 
+function defaultMaxLength(project) {
+  if (project === 'noble-post-quantum') return 65536;
+  if (project === 'noble-hashes' || project === 'noble-ciphers') return 16384;
+  return 4096;
+}
+
 const baselineSpecs = new Map();
 for (const item of selected) {
-  const maxLength = item.maxLength ?? (item.project === 'noble-post-quantum' ? 65536 : 4096);
+  const maxLength = item.maxLength ?? defaultMaxLength(item.project);
   const timeoutSeconds = item.timeout ?? 30;
   const seed = item.seed ?? 0x4d555441;
   const key = `${item.project}:${item.phase}:${maxLength}:${timeoutSeconds}:${seed}`;
@@ -162,7 +184,7 @@ for (const [index, item] of selected.entries()) {
   const filename = path.join(sourceRoot, item.file);
   const corpus = path.join(temporary, 'corpus');
   const artifacts = path.join(temporary, 'artifacts');
-  const maxLength = item.maxLength ?? (item.project === 'noble-post-quantum' ? 65536 : 4096);
+  const maxLength = item.maxLength ?? defaultMaxLength(item.project);
   const timeoutSeconds = item.timeout ?? 30;
   const started = Date.now();
   let execution;

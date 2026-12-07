@@ -64,6 +64,8 @@ export function mergeWorkerStats(results, { seed, corpusEntries, elapsedSeconds 
     features: featureNames.length > 0 ? featureNames.length : Math.max(...ordered.map((result) => result.features)),
     coverageEvery: first.coverageEvery ?? null,
     coverageSeconds: first.coverageSeconds ?? null,
+    idleSeconds: first.idleSeconds ?? null,
+    idleStopped: ordered.every((result) => result.idleStopped === true),
     coverageSamples: ordered.reduce((sum, result) => sum + (result.coverageSamples ?? 0), 0),
     coverageFeatures: featureNames.filter((feature) => feature.startsWith('v8:')).length,
     guidanceCases: ordered.reduce((sum, result) => sum + (result.guidanceCases ?? 0), 0),
