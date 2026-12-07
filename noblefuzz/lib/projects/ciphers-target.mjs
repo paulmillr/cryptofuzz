@@ -19,7 +19,8 @@ const GCM_IV_LENGTHS = Object.freeze([
   ...Array.from({ length: 25 }, (_, index) => 8 + index),
   64, 128, 513, 528, 1024,
 ]);
-const WEBCRYPTO_GCM_IV_LENGTHS = Object.freeze([8, 12, 16, 24, 32, 64, 128]);
+// Node < 24.22 WebCrypto AES-GCM rejects IVs shorter than 12 bytes (fixed in nodejs/node#66237).
+const WEBCRYPTO_GCM_IV_LENGTHS = Object.freeze([12, 16, 24, 32, 64, 128]);
 const AES_KEY_LENGTHS = Object.freeze([16, 24, 32]);
 const FF1_RADICES = Object.freeze([2, 3, 8, 10, 16, 26, 36, 62, 256, 1000, 65535]);
 const GF128_R = 0xe1000000000000000000000000000000n;
