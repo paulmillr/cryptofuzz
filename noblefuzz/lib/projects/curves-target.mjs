@@ -779,8 +779,8 @@ function blsOperation(info, testcase) {
       break;
     }
     case 'BLS_PrivateToPublic_G2': result = Q; break;
-    case 'BLS_HashToG1': result = curve.G1.hashToCurve(testcase.message, { DST: testcase.dst }); break;
-    case 'BLS_HashToG2': result = curve.G2.hashToCurve(testcase.message, { DST: testcase.dst }); break;
+    case 'BLS_HashToG1': result = curve.G1.hashToCurve(testcase.message, testcase.dst.length > 0 ? { DST: testcase.dst } : undefined); break;
+    case 'BLS_HashToG2': result = curve.G2.hashToCurve(testcase.message, testcase.dst.length > 0 ? { DST: testcase.dst } : undefined); break;
     case 'BLS_MapToG1': result = curve.G1.mapToCurve(a); break;
     case 'BLS_MapToG2': result = curve.G2.mapToCurve([a, b]); break;
     case 'BLS_Compress_G1':
@@ -789,11 +789,21 @@ function blsOperation(info, testcase) {
     case 'BLS_Decompress_G2': result = curve.G2.Point.fromBytes(Q.toBytes(true)); assert(result.equals(Q), 'G2 codec round-trip', testcase); break;
     case 'BLS_IsG1OnCurve': P.assertValidity(); result = P; break;
     case 'BLS_IsG2OnCurve': Q.assertValidity(); result = Q; break;
-    case 'BLS_G1_Add': result = P.add(P2); assert(result.equals(curve.G1.Point.BASE.multiply((a + b) % curve.fields.Fr.ORDER)), 'G1 addition', testcase); break;
+    case 'BLS_G1_Add': {
+      result = P.add(P2);
+      const sum = (a + b) % curve.fields.Fr.ORDER;
+      assert(sum === 0n ? result.is0() : result.equals(curve.G1.Point.BASE.multiply(sum)), 'G1 addition', testcase);
+      break;
+    }
     case 'BLS_G1_Mul': result = P.multiply(b); assert(result.equals(curve.G1.Point.BASE.multiply(a * b % curve.fields.Fr.ORDER)), 'G1 multiplication', testcase); break;
     case 'BLS_G1_Neg': result = P.negate(); assert(result.add(P).is0(), 'G1 negation', testcase); break;
     case 'BLS_G1_IsEq': assert(P.equals(P) && P.equals(P2) === (a === b), 'G1 equality', testcase); result = P; break;
-    case 'BLS_G2_Add': result = Q.add(Q2); assert(result.equals(curve.G2.Point.BASE.multiply((a + b) % curve.fields.Fr.ORDER)), 'G2 addition', testcase); break;
+    case 'BLS_G2_Add': {
+      result = Q.add(Q2);
+      const sum = (a + b) % curve.fields.Fr.ORDER;
+      assert(sum === 0n ? result.is0() : result.equals(curve.G2.Point.BASE.multiply(sum)), 'G2 addition', testcase);
+      break;
+    }
     case 'BLS_G2_Mul': result = Q.multiply(b); assert(result.equals(curve.G2.Point.BASE.multiply(a * b % curve.fields.Fr.ORDER)), 'G2 multiplication', testcase); break;
     case 'BLS_G2_Neg': result = Q.negate(); assert(result.add(Q).is0(), 'G2 negation', testcase); break;
     case 'BLS_G2_IsEq': assert(Q.equals(Q) && Q.equals(Q2) === (a === b), 'G2 equality', testcase); result = Q; break;
@@ -811,7 +821,7 @@ function blsOperation(info, testcase) {
       if (testcase.curve !== 'BLS12_381') throw new Error('BLS signatures require BLS12-381');
       const bls = curve.longSignatures;
       const secret = numberToBytes(a, curve.fields.Fr.BYTES);
-      const hashed = bls.hash(testcase.message, testcase.dst);
+      const hashed = bls.hash(testcase.message, testcase.dst.length > 0 ? testcase.dst : undefined);
       const signature = bls.sign(hashed, secret);
       const publicKey = bls.getPublicKey(secret);
       assert(bls.verify(signature, hashed, publicKey), 'BLS signature verification', testcase);
@@ -850,7 +860,7 @@ function materializeRawBls(info, testcase) {
   } else if (testcase.operation === 'BLS_Verify') {
     const bls = curve.longSignatures;
     const secret = numberToBytes(a, curve.fields.Fr.BYTES);
-    const hashed = bls.hash(testcase.message, testcase.dst);
+    const hashed = bls.hash(testcase.message, testcase.dst.length > 0 ? testcase.dst : undefined);
     raw.publicKey = Uint8Array.from(bls.getPublicKey(secret).toBytes(true));
     raw.signature = Uint8Array.from(bls.sign(hashed, secret).toBytes(true));
   } else if (['BLS_Decompress_G1', 'BLS_Decompress_G2', 'BLS_IsG1OnCurve', 'BLS_IsG2OnCurve'].includes(testcase.operation)) {
@@ -1052,7 +1062,8 @@ function executePrimeOrderGroup(primeGroups, testcase, capabilities) {
   const b = bytesToNumber(testcase.secretB) % (Fn.ORDER - 1n) + 1n;
   const P = Point.BASE.multiply(a);
   const Q = Point.BASE.multiply(b);
-  assert(P.add(Q).equals(Point.BASE.multiply((a + b) % Fn.ORDER)), `${testcase.curve} add`, testcase);
+  const sum = (a + b) % Fn.ORDER;
+  assert(sum === 0n ? P.add(Q).is0() : P.add(Q).equals(Point.BASE.multiply(sum)), `${testcase.curve} add`, testcase);
   assert(P.subtract(Q).add(Q).equals(P), `${testcase.curve} sub`, testcase);
   assert(P.add(P.negate()).is0(), `${testcase.curve} neg`, testcase);
   assert(P.multiply(b).equals(Point.BASE.multiply((a * b) % Fn.ORDER)), `${testcase.curve} mul`, testcase);
@@ -1267,7 +1278,8 @@ function executeBlsExtended(pairing, testcase, capabilities) {
   const bnInfo = pairing.get('alt_bn128');
   const bls = blsInfo.curve;
   const bn = bnInfo.curve;
-  const [a, b] = blsScalars(bls, testcase);
+  const [a, bRaw] = blsScalars(bls, testcase);
+  const b = a === bRaw ? (bRaw === 1n ? 2n : bRaw - 1n) : bRaw;
   const skA = numberToBytes(a, bls.fields.Fr.BYTES);
   const skB = numberToBytes(b, bls.fields.Fr.BYTES);
 
