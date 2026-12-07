@@ -154,6 +154,10 @@ function mclPoint(kind, point) {
 function mclDeserializeBytes(kind, bytes) {
   const result = new mcl[kind]();
   result.deserialize(bytes);
+  if (!result.isValidOrder()) throw new Error(`mcl ${kind} invalid subgroup order`);
+  if (!Buffer.from(result.serialize()).equals(Buffer.from(bytes))) {
+    throw new Error(`mcl ${kind} non-canonical encoding`);
+  }
   return result;
 }
 
@@ -898,9 +902,13 @@ function executeRawBls(info, testcase, capabilities) {
     if (!verified.accepted) return rawOutcome(false);
     assert(typeof verified.value === 'boolean', 'raw BLS verification result type', testcase);
     if (verified.value === true && testcase.curve === 'BLS12_381') {
-      // Independent mcl-wasm subgroup & canonical encoding check on accepted key & signature.
-      assert(attempt(() => mclDeserializeBytes('G1', testcase.publicKey)).accepted, 'raw BLS accepted pubkey mcl oracle', testcase);
-      assert(attempt(() => mclDeserializeBytes('G2', testcase.signature)).accepted, 'raw BLS accepted sig mcl oracle', testcase);
+      // Independent mcl-wasm subgroup & canonical encoding check on accepted compressed key & signature.
+      if (testcase.publicKey.length === 48) {
+        assert(attempt(() => mclDeserializeBytes('G1', testcase.publicKey)).accepted, 'raw BLS accepted pubkey mcl oracle', testcase);
+      }
+      if (testcase.signature.length === 96) {
+        assert(attempt(() => mclDeserializeBytes('G2', testcase.signature)).accepted, 'raw BLS accepted sig mcl oracle', testcase);
+      }
     }
     return rawOutcome(verified.value);
   }

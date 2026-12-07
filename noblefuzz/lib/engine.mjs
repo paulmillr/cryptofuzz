@@ -312,16 +312,42 @@ export async function runEngine(options) {
     return names;
   };
 
+  const sendHeartbeat = () => {
+    if (process.send !== undefined) {
+      try {
+        process.send({ type: 'heartbeat', phase, workerId, runs: stats.runs }, () => {});
+      } catch (_) {
+        // The supervisor may already be terminating the fleet.
+      }
+    }
+  };
+  let lastHeartbeatAt = start;
+  const maybeBootstrapHeartbeat = async () => {
+    const now = performance.now();
+    if (now - lastHeartbeatAt >= 5_000) {
+      lastHeartbeatAt = now;
+      sendHeartbeat();
+      await yieldToEvents();
+    }
+  };
+
   let lastFeatureAt = start;
   if (bootstrap) {
-    for (const testcase of existing) await runOne(testcase, false);
+    for (const testcase of existing) {
+      if (performance.now() >= deadline) break;
+      await runOne(testcase, false);
+      await maybeBootstrapHeartbeat();
+    }
     for (const testcase of project.seedCases(phase, prng, target, maxLength)) {
+      if (stats.runs > 0 && performance.now() >= deadline) break;
       if (!corpus.hashes.has(createHash('sha256').update(encodeCase(testcase)).digest('hex'))) {
         const names = await runOne(testcase, false);
         await corpus.add(testcase);
         corpus.setFeatures(testcase, names);
+        await maybeBootstrapHeartbeat();
       }
     }
+    sendHeartbeat();
   } else {
     for (const testcase of existing) {
       const names = caseFeatureNames(testcase, target, project);
@@ -381,13 +407,7 @@ export async function runEngine(options) {
     await runOne(testcase, true, true, lineage);
 
     if (stats.runs >= nextYield) {
-      if (process.send !== undefined) {
-        try {
-          process.send({ type: 'heartbeat', phase, workerId, runs: stats.runs }, () => {});
-        } catch (_) {
-          // The supervisor may already be terminating the fleet.
-        }
-      }
+      sendHeartbeat();
       await yieldToEvents();
       nextYield = stats.runs + project.yieldInterval(phase);
     }
